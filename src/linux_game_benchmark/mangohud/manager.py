@@ -58,23 +58,34 @@ class MangoHudManager:
 
     @staticmethod
     def get_version() -> Optional[str]:
-        """Get MangoHud version."""
+        """Get MangoHud version, None if it cannot be told.
+
+        `mangohud --version` exists since 0.7; the 0.6 wrapper hands "--version" to env as the program to start and
+        prints "env: '--version': No such file or directory" (Ubuntu 24.04 ships 0.6.9) - that is no version. Then the
+        package manager is asked.
+        """
         try:
-            result = subprocess.run(
-                ["mangohud", "--version"],
-                capture_output=True,
-                text=True,
-            )
-            # Version output varies, try to extract version number
-            output = result.stdout.strip() or result.stderr.strip()
-            if output:
-                # Try common patterns
+            result = subprocess.run(["mangohud", "--version"], capture_output=True, text=True, timeout=5)
+            output = result.stdout.strip()
+            if result.returncode == 0 and any(c.isdigit() for c in output):
                 for line in output.split("\n"):
-                    if "MangoHud" in line or "mangohud" in line.lower():
+                    if "mangohud" in line.lower():
                         return line.strip()
                 return output.split("\n")[0].strip()
         except Exception:
             pass
+        for cmd in (["dpkg-query", "-W", "-f=${Version}", "mangohud"],
+                    ["rpm", "-q", "--qf", "%{VERSION}", "mangohud"],
+                    ["pacman", "-Q", "mangohud"]):
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            except Exception:
+                continue
+            version = result.stdout.strip().split()[-1] if result.returncode == 0 and result.stdout.strip() else ""
+            if version and version[0].isdigit():
+                return f"MangoHud {version}"
         return None
 
     def prepare_log_directory(self, game_name: str, run_id: Optional[str] = None) -> Path:

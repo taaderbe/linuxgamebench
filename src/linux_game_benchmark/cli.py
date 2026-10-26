@@ -875,7 +875,7 @@ def check() -> None:
     # MangoHud
     mangohud = check_mangohud_installation()
     if mangohud["installed"]:
-        console.print(f"[green]MangoHud:[/green] {mangohud.get('version', 'Installed')}")
+        console.print(f"[green]MangoHud:[/green] {mangohud.get('version') or 'Installed'}")
 
         # Check if MangoHud is globally enabled
         if _check_mangohud_global_config():

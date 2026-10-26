@@ -63,45 +63,51 @@ Requirements: glibc >= 2.28 (Ubuntu 20.04+, Debian 11+, Fedora 36+) and FUSE. Ma
 ### Arch Linux / CachyOS (Recommended)
 
 ```bash
-# Install MangoHud and Vulkan tools
-sudo pacman -S mangohud lib32-mangohud vulkan-tools
+# Install MangoHud, Vulkan tools and git
+sudo pacman -S mangohud lib32-mangohud vulkan-tools git
 
-# Install pipx (manages Python CLI tools)
-sudo pacman -S python-pipx
+# Install pipx (manages Python CLI tools); python-pipx 1.18 misses its filelock dependency
+sudo pacman -S python-pipx python-filelock
 
-# Install the tool
+# Install the tool, then put ~/.local/bin on your PATH
 pipx install git+https://github.com/taaderbe/linuxgamebench.git
+pipx ensurepath
 ```
 
 ### Ubuntu/Debian
 
 ```bash
-sudo apt install mangohud vulkan-tools pipx
+sudo apt install mangohud vulkan-tools git pipx
 pipx install git+https://github.com/taaderbe/linuxgamebench.git
+pipx ensurepath
 ```
 
 ### Fedora
 
 ```bash
-# Install MangoHud and Vulkan tools
-sudo dnf install mangohud vulkan-tools
+# Install MangoHud, Vulkan tools and git
+sudo dnf install mangohud vulkan-tools git
 
 # Install pipx
 sudo dnf install pipx
 
-# Install the tool
+# Install the tool, then put ~/.local/bin on your PATH
 pipx install git+https://github.com/taaderbe/linuxgamebench.git
+pipx ensurepath
 ```
 
 ### openSUSE Tumbleweed
 
 ```bash
 # All packages available in main repo
-sudo zypper install mangohud vulkan-tools python313-pipx
+sudo zypper install mangohud vulkan-tools git python313-pipx
 
-# Install the tool
+# Install the tool, then put ~/.local/bin on your PATH
 pipx install git+https://github.com/taaderbe/linuxgamebench.git
+pipx ensurepath
 ```
+
+After `pipx ensurepath`, **close the terminal and open a new one** - otherwise the shell answers `lgb: command not found`.
 
 ### Optional: Install the GUI
 
@@ -129,7 +135,8 @@ pipx inject linux-game-benchmark PySide6
 
 **Or install CLI + GUI together (fresh install):**
 ```bash
-pipx install "linux-game-benchmark[gui]" git+https://github.com/taaderbe/linuxgamebench.git
+pipx install "linux-game-benchmark[gui] @ git+https://github.com/taaderbe/linuxgamebench.git"
+pipx ensurepath
 ```
 
 **Launch the GUI:**
