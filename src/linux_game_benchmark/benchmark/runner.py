@@ -21,11 +21,6 @@ from linux_game_benchmark.mangohud.config_manager import MangoHudConfigManager
 from linux_game_benchmark.benchmark.game_launcher import GameLauncher
 from linux_game_benchmark.analysis.metrics import FrametimeAnalyzer, FPSTargetEvaluator
 from linux_game_benchmark.system.hardware_info import get_system_info
-from linux_game_benchmark.steam.launch_options import (
-    set_launch_options,
-    restore_launch_options,
-    get_launch_options,
-)
 from linux_game_benchmark.benchmark.storage import BenchmarkStorage
 from linux_game_benchmark.analysis.report_generator import generate_overview_report
 
@@ -172,15 +167,6 @@ class BenchmarkRunner:
             self._log("MangoHud config set for benchmark logging")
         self._mangohud_manager = mangohud_manager
 
-        # Set Steam launch options (just MANGOHUD=1 %command%)
-        self._log("Setting Steam launch options...")
-        try:
-            set_launch_options(config.app_id, "MANGOHUD=1 %command%")
-            self._log("Launch options: MANGOHUD=1 %command%")
-        except Exception as e:
-            self._log(f"Warning: Could not set launch options: {e}")
-            self._log("Please set manually in Steam: MANGOHUD=1 %command%")
-
         # Initialize launcher
         self.launcher = GameLauncher()
 
@@ -244,13 +230,6 @@ class BenchmarkRunner:
                     self._mangohud_manager.restore_config()
             except Exception as e:
                 self._log(f"Warning: Could not restore MangoHud config: {e}")
-
-            # Restore original Steam launch options
-            try:
-                self._log("Restoring original Steam launch options...")
-                restore_launch_options(config.app_id)
-            except Exception as e:
-                self._log(f"Warning: Could not restore launch options: {e}")
 
         session.finished_at = datetime.now()
 
@@ -390,7 +369,7 @@ class BenchmarkRunner:
             start_time=datetime.now(),
         )
 
-        # Launch game - launch options are already set at session level
+        # Launch game - MangoHud config is already set at session level
         self._log(f"Launching {config.game_name}...")
 
         success = self.launcher.launch(

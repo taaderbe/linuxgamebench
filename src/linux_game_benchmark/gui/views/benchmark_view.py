@@ -374,7 +374,7 @@ class BenchmarkView(QWidget):
         except Exception:
             pass
 
-        # Step 2: Setup MangoHud + launch options
+        # Step 2: Setup MangoHud
         # Session start: a Proton prefix written after this belongs to this run
         self._session_start = time.time()
         app_id = self._game.get("app_id", 0)
@@ -460,7 +460,7 @@ class BenchmarkView(QWidget):
     def _on_analysis_done(self, metrics: dict):
         self._metrics = metrics
 
-        # Restore MangoHud and launch options
+        # Restore MangoHud config
         app_id = self._game.get("app_id", 0)
         self._restore_worker = MangoHudRestoreWorker(app_id, parent=self)
         self._restore_worker.start()

@@ -137,7 +137,7 @@ class UpdateCheckWorker(QThread):
 
 
 class MangoHudSetupWorker(QThread):
-    """Set MangoHud config for benchmarking and set Steam launch options."""
+    """Set MangoHud config for benchmarking."""
     finished = Signal(bool, str, str)  # (success, error_msg, log_dir)
 
     def __init__(self, app_id: int, output_dir: Path, gpu_pci: str = "",
@@ -152,7 +152,6 @@ class MangoHudSetupWorker(QThread):
     def run(self):
         try:
             from linux_game_benchmark.mangohud.config_manager import MangoHudConfigManager
-            from linux_game_benchmark.steam.launch_options import set_launch_options
 
             mgr = MangoHudConfigManager()
             mgr.backup_config()
@@ -169,15 +168,13 @@ class MangoHudSetupWorker(QThread):
                 gpu_pci_dev=self._gpu_pci or None,
             )
 
-            set_launch_options(self._app_id, "MANGOHUD=1 %command%")
-
             self.finished.emit(True, "", str(log_dir))
         except Exception as e:
             self.finished.emit(False, str(e), "")
 
 
 class MangoHudRestoreWorker(QThread):
-    """Restore MangoHud config and Steam launch options after benchmark."""
+    """Restore MangoHud config after benchmark."""
     finished = Signal()
 
     def __init__(self, app_id: int, parent=None):
@@ -187,9 +184,7 @@ class MangoHudRestoreWorker(QThread):
     def run(self):
         try:
             from linux_game_benchmark.mangohud.config_manager import MangoHudConfigManager
-            from linux_game_benchmark.steam.launch_options import restore_launch_options
             MangoHudConfigManager().restore_config()
-            restore_launch_options(self._app_id)
         except Exception:
             pass
         self.finished.emit()

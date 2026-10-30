@@ -28,7 +28,7 @@ class _WheelFilter(QObject):
 
 
 def _cleanup():
-    """Restore MangoHud config and Steam launch options on exit."""
+    """Restore MangoHud config on exit."""
     try:
         from linux_game_benchmark.mangohud.config_manager import MangoHudConfigManager
         mgr = MangoHudConfigManager()

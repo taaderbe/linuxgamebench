@@ -1303,7 +1303,6 @@ def benchmark(
     from linux_game_benchmark.benchmark.storage import BenchmarkStorage, SystemFingerprint
     from linux_game_benchmark.analysis.report_generator import generate_multi_resolution_report
     from linux_game_benchmark.system.hardware_info import get_system_info, detect_discrete_gpu_pci
-    from linux_game_benchmark.steam.launch_options import set_launch_options, restore_launch_options
     from linux_game_benchmark.api import upload_benchmark, check_api_status
 
     # Check MangoHud
@@ -1385,20 +1384,6 @@ def benchmark(
         log_duration=duration,  # Auto-stop after duration
         gpu_pci_dev=gpu_pci,
     )
-
-    # Set Steam launch options - use both MANGOHUD_CONFIGFILE and MANGOHUD_CONFIG
-    # Belt-and-suspenders approach for multi-GPU systems
-    try:
-        config_path = mangohud_manager.config_file
-        if gpu_pci:
-            # Escape colons for MANGOHUD_CONFIG (uses : as delimiter)
-            pci_escaped = gpu_pci.replace(":", r"\:")
-            launch_opts = f'MANGOHUD=1 MANGOHUD_CONFIGFILE={config_path} MANGOHUD_CONFIG="pci_dev={pci_escaped}" %command%'
-        else:
-            launch_opts = f'MANGOHUD=1 MANGOHUD_CONFIGFILE={config_path} %command%'
-        set_launch_options(steam_app_id, launch_opts)
-    except Exception as e:
-        console.print(f"[yellow]Warning: Could not set launch options: {e}[/yellow]")
 
     # Check/save fingerprint
     fp = SystemFingerprint.from_system_info(system_info)
@@ -1887,10 +1872,6 @@ def benchmark(
         console.print("\n[yellow]Cancelled[/yellow]")
     finally:
         mangohud_manager.restore_config()
-        try:
-            restore_launch_options(steam_app_id)
-        except:
-            pass
 
     # End of session summary
     if not recordings:
