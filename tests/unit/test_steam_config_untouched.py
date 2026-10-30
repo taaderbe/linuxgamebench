@@ -130,9 +130,8 @@ def test_benchmark_leaves_localconfig_vdf_untouched(tmp_path, monkeypatch, state
     steam = lambda snapshot: {k: v for k, v in snapshot.items() if k.startswith("Steam/")}
     assert sorted(steam(after)) == sorted(steam(before)), "a file appeared or vanished in the Steam tree (a .bak?)"
     assert steam(after) == steam(before), "a Steam file was changed (bytes or mtime)"
-    if way != "gui":  # the GUI restore worker still deletes the user's MangoHud.conf: pre-existing, see card 008 follow-up
-        mango = lambda snapshot: {k: v[0] for k, v in snapshot.items() if "MangoHud" in k}
-        assert mango(after) == mango(before) != {}, "MangoHud.conf not restored, or a backup/marker file is left over"
+    mango = lambda snapshot: {k: v[0] for k, v in snapshot.items() if "MangoHud" in k}
+    assert mango(after) == mango(before) != {}, "MangoHud.conf not restored, or a backup/marker file is left over"
     assert problems == []
 
 

@@ -46,6 +46,9 @@ class MangoHudConfigManager:
                 # User had original config - restore it
                 shutil.copy2(self.backup_file, self.config_file)
                 self.backup_file.unlink()
+                # The file is the user's again: a later restore_config() on this instance (the GUI builds a new
+                # manager for the restore step) must not take it for our benchmark config and delete it.
+                self._had_original_config = True
             else:
                 # User had no config - delete our benchmark config
                 if self.config_file.exists():
