@@ -37,9 +37,10 @@ def fake_run(answers, calls):
         rc, out, err = answers[cmd[0]]
         if isinstance(out, list):
             fmt = cmd[-2].removeprefix("-f=")
-            out = "".join(fmt.replace("${Version}", v).replace("%{VERSION}", v).replace("${Package}", "mangohud")
-                          .replace("%{NAME}", "mangohud") for v in out)
-        return SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+            out = "".join(fmt.replace("${Version}", v).replace("%{VERSION}", v) for v in out)
+        # like subprocess.run: without capture_output=True and text=True there is no str on stdout
+        return SimpleNamespace(returncode=rc, stdout=out if kwargs.get("capture_output") and kwargs.get("text") else None,
+                               stderr=err)
     return run
 
 
