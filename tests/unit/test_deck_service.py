@@ -1105,6 +1105,22 @@ def test_a_steam_game_sends_no_marker_and_no_launcher(auto):
     assert "launcher" not in payload["device_state"]["software"]
 
 
+def test_the_recorder_never_claims_to_have_checked_the_scheduler(auto, tmp_path, monkeypatch):
+    """It does not measure sched-ext (flatten_system sends null): a flag would turn every Deck run into "default scheduler"."""
+    from unittest.mock import MagicMock, patch
+
+    from linux_game_benchmark.config.settings import settings
+    monkeypatch.setattr(type(settings), "AUTH_FILE", tmp_path / "auth.json")       # never the real login of whoever runs the tests
+    auto.chord(T0 + 20)
+    auto.service.tick(T0 + 81)
+    http = MagicMock()
+    http.__enter__.return_value.post.return_value = MagicMock(status_code=500, json=lambda: {})
+    with patch("linux_game_benchmark.api.client.httpx.Client", return_value=http):
+        upload.send(auto.sent[0])                                  # what prepare() built, through the real client
+    body = http.__enter__.return_value.post.call_args.kwargs["json"]
+    assert "scheduler_checked" not in auto.sent[0] and "scheduler_checked" not in body and body["system"]["scheduler"] is None
+
+
 def test_a_shortcut_without_a_name_is_kept_not_uploaded(auto):
     auto.game = GameInfo(3000000000, "Non-Steam game", pid=4242)
     auto.running = {3000000000}
