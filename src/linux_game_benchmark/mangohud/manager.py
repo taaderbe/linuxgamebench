@@ -74,8 +74,9 @@ class MangoHudManager:
                 return output.split("\n")[0].strip()
         except Exception:
             pass
-        for cmd in (["dpkg-query", "-W", "-f=${Version}", "mangohud"],
-                    ["rpm", "-q", "--qf", "%{VERSION}", "mangohud"],
+        # The newline in the formats keeps two installed architectures on separate lines instead of gluing the versions
+        for cmd in (["dpkg-query", "-W", "-f=${Version}\n", "mangohud"],
+                    ["rpm", "-q", "--qf", "%{VERSION}\n", "mangohud"],
                     ["pacman", "-Q", "mangohud"]):
             if not shutil.which(cmd[0]):
                 continue
@@ -83,9 +84,10 @@ class MangoHudManager:
                 result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
             except Exception:
                 continue
-            version = result.stdout.strip().split()[-1] if result.returncode == 0 and result.stdout.strip() else ""
+            output = result.stdout.strip()
+            version = output.split("\n")[0].split()[-1] if result.returncode == 0 and output else ""
             if version and version[0].isdigit():
-                return f"MangoHud {version}"
+                return version
         return None
 
     def prepare_log_directory(self, game_name: str, run_id: Optional[str] = None) -> Path:

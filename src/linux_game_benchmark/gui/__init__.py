@@ -26,7 +26,7 @@ def launch():
                 "Ubuntu/Debian: sudo apt install libgl1 libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3\n"
                 "Fedora:        sudo dnf install mesa-libGL mesa-libEGL libxkbcommon fontconfig dbus-libs\n"
                 "Arch:          sudo pacman -S mesa libxkbcommon fontconfig dbus\n"
-                "The command line (lgb) works without them."
+                "The command line works without them."
             )
         sys.exit(1)
 

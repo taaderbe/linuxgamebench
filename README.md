@@ -66,7 +66,7 @@ Requirements: glibc >= 2.28 (Ubuntu 20.04+, Debian 11+, Fedora 36+) and FUSE. Ma
 # Install MangoHud, Vulkan tools and git
 sudo pacman -S mangohud lib32-mangohud vulkan-tools git
 
-# Install pipx (manages Python CLI tools); python-pipx 1.18 misses its filelock dependency
+# Install pipx (manages Python CLI tools)
 sudo pacman -S python-pipx python-filelock
 
 # Install the tool, then put ~/.local/bin on your PATH
