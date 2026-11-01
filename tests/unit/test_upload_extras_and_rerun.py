@@ -136,10 +136,13 @@ def test_the_flag_goes_top_level_and_only_when_true(config_dir, via_module, sche
 
 def test_the_cli_marks_both_of_its_uploads_as_checked():
     """cli.py is one long function: read the source instead of running a benchmark. It measures sched-ext once per recording
-    (process_recording), and both the first upload and the retry after the login send what it found."""
+    (process_recording), and both the first upload and the retry after the login send the flag and the value it found."""
     tree = ast.parse(Path(importlib.util.find_spec("linux_game_benchmark.cli").origin).read_text())
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "upload_benchmark"]
     assert [any(k.arg == "scheduler_checked" and isinstance(k.value, ast.Constant) and k.value.value is True for k in c.keywords) for c in calls] == [True, True]
+    systems = [next(k.value for k in c.keywords if k.arg == "system_info") for c in calls]       # what the flag vouches for: the measured value goes out
+    assert [any(isinstance(k, ast.Constant) and k.value == "scheduler" and ast.unparse(v) == "scheduler" for k, v in zip(s.keys, s.values)) for s in systems] == [True, True]
+    assert "scheduler = detect_sched_ext()" in [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Assign)]
 
 
 @pytest.mark.parametrize("metrics,scheduler,checked", [
