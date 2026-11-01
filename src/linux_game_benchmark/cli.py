@@ -218,9 +218,9 @@ def require_latest_version() -> None:
     Require latest client version for upload commands.
 
     Checks server version and forces update if outdated.
-    Exits if user declines update. After a yes it exits too, updated or not, so
-    the gate stays closed wherever pipx is there. Only without pipx the user
-    gets the instructions and the command continues, as it always did.
+    Exits if user declines update. After a yes it exits only when the installed
+    files changed, this process is then out of date. Otherwise the user has the
+    instructions and the command continues.
     """
     from linux_game_benchmark.api.client import check_for_updates
 
@@ -235,12 +235,10 @@ def require_latest_version() -> None:
 
             if typer.confirm("Update now?", default=True):
                 from linux_game_benchmark.config.settings import settings
-                from linux_game_benchmark.self_update import FAILED, UPDATED, perform_update
+                from linux_game_benchmark.self_update import UPDATED, perform_update
 
-                result = perform_update(new_version, console, settings.API_BASE_URL)
-                if result == UPDATED:
+                if perform_update(new_version, console, settings.API_BASE_URL) == UPDATED:
                     console.print("[yellow]Please run the command again.[/yellow]")
-                if result in (UPDATED, FAILED):
                     raise typer.Exit(0)
             else:
                 console.print("[red]Upload requires latest version. Exiting.[/red]")

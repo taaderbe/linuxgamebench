@@ -231,9 +231,10 @@ def test_install_without_pipx_gets_checked_command(monkeypatch, tmp_path, env, t
 
 
 # id: (environment, [(return code, version left behind)], commands run, outcome, AppImage path). Nothing to run
-# (AppImage, plain venv, system python): the gate stays closed (FAILED) where pipx is there, else the command goes on.
+# (AppImage, plain venv, system python), or what ran changed nothing: NOT_UPDATED, with the hand command (AppImage: the
+# download instructions) printed, pipx there or not - the command goes on. UPDATED: the files on disk changed.
 # The installed version differs from the running one (settings.CLIENT_VERSION) in every case: both-fail and
-# both-succeed-version-stays change nothing on disk, so they stay FAILED with the command and no "Installed ...".
+# both-succeed-version-stays change nothing on disk, so they stay NOT_UPDATED with the command and no "Installed ...".
 APP = "/home/user/Apps/[beta]/LinuxGameBench-x86_64.AppImage"
 CASES = {
     "upgrade-lifts": ("pipx", [(0, TARGET)], "up", "UPDATED", None),
@@ -244,20 +245,20 @@ CASES = {
     "newer-than-target-is-fine": ("pipx", [(0, "0.1.51")], "up", "UPDATED", None),
     "partial-progress-is-updated": ("pipx", [(0, "0.1.49"), (0, "0.1.49")], "up force", "UPDATED", None),
     "step-back-is-updated": ("pipx", [(0, "0.1.47"), (0, "0.1.47")], "up force", "UPDATED", None),
-    "both-fail": ("pipx", [(1, SAME), (2, SAME)], "up force", "FAILED", None),
-    "both-succeed-version-stays": ("pipx", [(0, SAME), (0, SAME)], "up force", "FAILED", None),
-    "pipx-not-found": ("pipx", [(FileNotFoundError(2, "No such file or directory", "pipx"), SAME)] * 2, "up force", "MANUAL", None),
+    "both-fail": ("pipx", [(1, SAME), (2, SAME)], "up force", "NOT_UPDATED", None),
+    "both-succeed-version-stays": ("pipx", [(0, SAME), (0, SAME)], "up force", "NOT_UPDATED", None),
+    "pipx-not-found": ("pipx", [(FileNotFoundError(2, "No such file or directory", "pipx"), SAME)] * 2, "up force", "NOT_UPDATED", None),
     "no-pipx-pip-lifts": ("pipx-without-pipx", [(0, TARGET)], "pip", "UPDATED", None),
     "no-pipx-pip-partial-progress": ("pipx-without-pipx", [(0, "0.1.49")], "pip", "UPDATED", None),
-    "no-pipx-pip-fails": ("pipx-without-pipx", [(1, SAME)], "pip", "MANUAL", None),
-    "no-pipx-pip-unchanged": ("pipx-without-pipx", [(0, SAME)], "pip", "MANUAL", None),
-    "plain-venv-runs-nothing": ("venv", [], "", "FAILED", None),
-    "plain-venv-without-pipx": ("venv-without-pipx", [], "", "MANUAL", None),
-    "plain-venv-without-pip-and-pipx": ("venv-without-pip-and-pipx", [], "", "MANUAL", None),
-    "outside-venv-runs-nothing": ("system", [], "", "FAILED", None),
-    "outside-venv-without-pipx": ("system-without-pipx", [], "", "MANUAL", None),
-    "appimage-despite-pipx": ("pipx", [], "", "FAILED", APP),
-    "appimage-without-pipx": ("system-without-pipx", [], "", "MANUAL", APP),
+    "no-pipx-pip-fails": ("pipx-without-pipx", [(1, SAME)], "pip", "NOT_UPDATED", None),
+    "no-pipx-pip-unchanged": ("pipx-without-pipx", [(0, SAME)], "pip", "NOT_UPDATED", None),
+    "plain-venv-runs-nothing": ("venv", [], "", "NOT_UPDATED", None),
+    "plain-venv-without-pipx": ("venv-without-pipx", [], "", "NOT_UPDATED", None),
+    "plain-venv-without-pip-and-pipx": ("venv-without-pip-and-pipx", [], "", "NOT_UPDATED", None),
+    "outside-venv-runs-nothing": ("system", [], "", "NOT_UPDATED", None),
+    "outside-venv-without-pipx": ("system-without-pipx", [], "", "NOT_UPDATED", None),
+    "appimage-despite-pipx": ("pipx", [], "", "NOT_UPDATED", APP),
+    "appimage-without-pipx": ("system-without-pipx", [], "", "NOT_UPDATED", APP),
 }
 
 
@@ -340,26 +341,29 @@ def test_update_info_imports_without_qt():
 
 @pytest.fixture
 def cli_world(monkeypatch, su):
-    """The cli with a newer version announced (never ask PROD) and perform_update replaced by its outcome."""
+    """The cli with a newer version announced (never ask PROD) and perform_update replaced by its outcome (None: the
+    real one, for a test in a faked world)."""
     cli = importlib.import_module("linux_game_benchmark.cli")
 
-    def setup(newer, answer, outcome):
+    def setup(newer, answer, outcome=None):
         calls = []
+        result = getattr(su, outcome) if outcome else None  # here: the cli swallows an error raised inside the gate
 
         def perform_update(target, console, api_base_url):
             calls.append((target, api_base_url))
-            return getattr(su, outcome)
+            return result
         monkeypatch.setattr("linux_game_benchmark.api.client.check_for_updates", lambda: newer)
         monkeypatch.setattr(cli.typer, "confirm", lambda *args, **kwargs: answer)
-        monkeypatch.setattr(su, "perform_update", perform_update)
+        if outcome:
+            monkeypatch.setattr(su, "perform_update", perform_update)
         return calls
     return cli, setup
 
 
 @pytest.mark.parametrize("newer, answer, outcome, exit_code", [
-    ("0.1.50", True, "UPDATED", 0), ("0.1.50", True, "FAILED", 0), ("0.1.50", True, "MANUAL", None),
+    ("0.1.50", True, "UPDATED", 0), ("0.1.50", True, "NOT_UPDATED", None),
     ("0.1.50", False, "UPDATED", 1), (None, True, "UPDATED", None),
-], ids=["updated-ends", "failed-ends", "manual-goes-on", "declined-ends-with-1", "nothing-newer"])
+], ids=["updated-ends", "not-updated-goes-on", "declined-ends-with-1", "nothing-newer"])
 def test_upload_gate(cli_world, capsys, newer, answer, outcome, exit_code):
     cli, setup = cli_world
     calls = setup(newer, answer, outcome)
@@ -374,9 +378,27 @@ def test_upload_gate(cli_world, capsys, newer, answer, outcome, exit_code):
     assert ("Please run the command again" in capsys.readouterr().out) == (performed and outcome == "UPDATED")
 
 
+@pytest.mark.parametrize("returns, env, appimage, gui", [
+    ([1, 2], "pipx", None, True), ([], "system", None, False), ([], "pipx", APP, False), ([1], "pipx-without-pipx", None, False),
+], ids=["pipx-failed-gui", "nothing-to-run", "appimage", "pip-failed"])
+def test_upload_gate_goes_on_with_the_hand_command(monkeypatch, tmp_path, su, cli_world, capsys, returns, env, appimage, gui):
+    """The real perform_update behind the gate: what it could not do, the person is shown (AppImage: where to
+    download) and the command goes on - nothing ends with exit 0 before the run."""
+    cli, setup = cli_world
+    setup(TARGET, True)
+    set_world(monkeypatch, tmp_path, env, gui, appimage)
+    monkeypatch.setattr(subprocess, "run", fake_run([(rc, "", SAME) for rc in returns], []))
+    monkeypatch.setattr(su, "installed_version", lambda: OLD)  # nothing changed on disk
+    cli.require_latest_version()  # returns: an Exit would fail the test
+    out = capsys.readouterr().out
+    assert "Please run the command again" not in out
+    assert (appimage in out and f"{site_url(settings.API_BASE_URL)}/faq.html#install-gui" in out) if appimage \
+        else update_info.manual_command(gui) in out  # [gui] and all, not eaten as a rich tag
+
+
 @pytest.mark.parametrize("answer, outcome, runs", [
-    (True, "UPDATED", False), (True, "FAILED", True), (True, "MANUAL", True), (False, "UPDATED", True),
-], ids=["updated-ends", "failed-goes-on", "manual-goes-on", "declined-goes-on"])
+    (True, "UPDATED", False), (True, "NOT_UPDATED", True), (False, "UPDATED", True),
+], ids=["updated-ends", "not-updated-goes-on", "declined-goes-on"])
 def test_start_check_only_updated_ends_the_command(monkeypatch, cli_world, answer, outcome, runs):
     from typer.testing import CliRunner
     cli, setup = cli_world
