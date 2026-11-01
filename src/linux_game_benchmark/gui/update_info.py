@@ -46,6 +46,10 @@ def has_gui() -> bool:
     return importlib.util.find_spec("PySide6") is not None
 
 
+def has_pip() -> bool:
+    return importlib.util.find_spec("pip") is not None
+
+
 def in_pipx_env() -> bool:
     return Path(sys.prefix, "pipx_metadata.json").is_file()
 
@@ -61,9 +65,18 @@ def pipx_available() -> bool:
 def manual_command(gui: Optional[bool] = None) -> str:
     """The command a person types to get the current version; gui=None keeps what is installed."""
     spec = install_spec(has_gui() if gui is None else gui)
-    if (in_pipx_env() and pipx_available()) or not in_venv():
+    if (in_pipx_env() and pipx_available()) or not in_venv() or not has_pip():
         return f'pipx install --force "{spec}"'
     return f'{shlex.quote(sys.executable)} -m pip install --upgrade "{spec}"'
+
+
+def pipx_missing(command: str) -> bool:
+    """True when `command` needs a pipx that is not installed."""
+    return command.startswith("pipx ") and not pipx_available()
+
+
+def pipx_help(api_base_url: str) -> str:
+    return f"pipx is missing. How to install it: {site_url(api_base_url)}/faq.html#install"
 
 
 def update_instructions(api_base_url: str, env: Optional[Mapping[str, str]] = None) -> UpdateInstructions:
@@ -86,9 +99,12 @@ def update_instructions(api_base_url: str, env: Optional[Mapping[str, str]] = No
             copy_text=PIPX_COMMAND,
         )
     command = manual_command()
+    text = f"Run:  {command}"
+    if pipx_missing(command):
+        text += f"\n{pipx_help(api_base_url)}"
     return UpdateInstructions(
         kind="pip",
-        text=f"Run:  {command}",
+        text=text,
         button="Copy Update Command",
         copy_text=command,
     )

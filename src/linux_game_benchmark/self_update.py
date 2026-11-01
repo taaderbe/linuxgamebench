@@ -17,6 +17,7 @@ import subprocess
 import sys
 from typing import Optional
 
+from linux_game_benchmark import __version__
 from linux_game_benchmark.api.client import _is_newer_version
 from linux_game_benchmark.gui.update_info import (
     PACKAGE,
@@ -24,12 +25,15 @@ from linux_game_benchmark.gui.update_info import (
     in_pipx_env,
     install_spec,
     manual_command,
+    pipx_available,
+    pipx_help,
+    pipx_missing,
     update_instructions,
 )
 
-UPDATED = "updated"  # a fresh interpreter reports the target version
-FAILED = "failed"    # pipx ran and the version stayed behind
-MANUAL = "manual"    # nothing here could do it, the user got the instructions
+UPDATED = "updated"  # the installed files changed, this process is out of date
+FAILED = "failed"    # no new version, pipx is there: the upload gate stays closed
+MANUAL = "manual"    # no new version, no pipx: the user got the instructions, the command goes on
 
 
 def installed_version() -> Optional[str]:
@@ -54,7 +58,7 @@ def perform_update(target: str, console, api_base_url: str) -> str:
     if how.kind == "appimage":
         console.print(how.text, markup=False, soft_wrap=True)
         console.print(how.open_url, markup=False, soft_wrap=True)
-        return MANUAL
+        return FAILED if pipx_available() else MANUAL
 
     # Decided up front: the steps replace the environment this process runs from
     gui = has_gui()
@@ -82,8 +86,16 @@ def perform_update(target: str, console, api_base_url: str) -> str:
             console.print("[green]Update complete![/green]")
             return UPDATED
 
+    # The server can be a release ahead of GitHub: the files are swapped all the same, this process must stop
+    if found is not None and found != __version__:
+        console.print(f"Updated to {found}, {target} is not available yet.", markup=False, soft_wrap=True)
+        return UPDATED
+
     if steps:
-        console.print(f"[yellow]Update did not finish: installed {found or 'unknown'}, need {target}.[/yellow]")
+        console.print(f"Update did not finish: installed {found or 'unknown'}, need {target}.",
+                      markup=False, soft_wrap=True, style="yellow")
     console.print("Update with this command:")
     console.print(command, markup=False, soft_wrap=True)
-    return FAILED if pipx_ran else MANUAL
+    if pipx_missing(command):
+        console.print(pipx_help(api_base_url), markup=False, soft_wrap=True)
+    return FAILED if pipx_ran or (not steps and pipx_available()) else MANUAL

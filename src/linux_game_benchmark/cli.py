@@ -218,9 +218,9 @@ def require_latest_version() -> None:
     Require latest client version for upload commands.
 
     Checks server version and forces update if outdated.
-    Exits if user declines update, and after an update that ran (updated or
-    failed). When nothing could be run here (AppImage, pip/venv) the user got
-    the instructions and the command continues, as it always did without pipx.
+    Exits if user declines update. After a yes it exits too, updated or not, so
+    the gate stays closed wherever pipx is there. Only without pipx the user
+    gets the instructions and the command continues, as it always did.
     """
     from linux_game_benchmark.api.client import check_for_updates
 

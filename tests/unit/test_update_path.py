@@ -1,23 +1,29 @@
 """
-Update path of the client: version check against the server and the
-instructions shown for pipx installs vs. the AppImage.
+Update path of the client: version check against the server, the instructions shown for pipx installs vs. the
+AppImage, and the self-update itself (self_update.py, the upload gate and the start-up check in cli.py).
 
 The check runs against a local fake server (GET /version), so the release
 scenario is covered without touching a real stage:
 - server announces a newer version  -> update offered
 - same or older version on the server -> nothing offered (no update loop)
 - server unreachable / broken answer -> nothing offered, no exception
+
+The self-update runs in a faked world (sys.prefix, PATH, PySide6, pip, subprocess.run, the installed version): every
+way to install ends updated, or with a command that works - never with an uninstall, never silently.
 """
 
 import importlib.machinery
 import io
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
 import threading
 import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -126,18 +132,22 @@ def test_site_url(api, site):
 
 # --- self-update: pipx upgrade, then pipx install --force with the extras; never uninstall first ---
 
+API = "https://linuxgamebench.com/api/v1"
 GUI_SPEC = "linux-game-benchmark[gui] @ git+https://github.com/taaderbe/linuxgamebench.git"
-OLD, TARGET, NOT_READ, SAME = "0.1.48", "0.1.50", "", None
+HELP = "pipx is missing. How to install it: https://linuxgamebench.com/faq.html#install"
+OLD, TARGET, NOT_READ, SAME = "0.1.48", "0.1.50", "", None  # OLD is the running version
 UP = ["pipx", "upgrade", "linux-game-benchmark"]
-ENVS = {  # name: (pipx environment, venv, pipx on the PATH)
-    "pipx": (True, True, True), "pipx-without-pipx": (True, True, False),
-    "venv": (False, True, True), "system": (False, False, True),
+ENVS = {  # name: (pipx environment, venv, pipx on the PATH, pip installed)
+    "pipx": (True, True, True, True), "pipx-without-pipx": (True, True, False, True),
+    "venv": (False, True, True, True), "venv-without-pipx": (False, True, False, True),
+    "venv-without-pip": (False, True, True, False), "venv-without-pip-and-pipx": (False, True, False, False),
+    "system": (False, False, True, True), "system-without-pipx": (False, False, False, True),
 }
 
 
 def set_world(monkeypatch, tmp_path, env, gui=False, appimage=None):
-    """Where the program runs: pipx marks its venvs with pipx_metadata.json, PySide6 is installed or not."""
-    pipx_env, venv, pipx = ENVS[env]
+    """Where the program runs: pipx marks its venvs with pipx_metadata.json, PySide6 and pip are installed or not."""
+    pipx_env, venv, pipx, pip = ENVS[env]
     prefix = tmp_path / env
     prefix.mkdir()
     if pipx_env:
@@ -148,20 +158,23 @@ def set_world(monkeypatch, tmp_path, env, gui=False, appimage=None):
     monkeypatch.setattr(sys, "executable", "/fake/bin/python")
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: ("/usr/bin/pipx" if pipx else None) if cmd == "pipx"
                         else real_which(cmd, *a, **k))
-    qt = types.ModuleType("PySide6")
-    qt.__spec__ = importlib.machinery.ModuleSpec("PySide6", None)
-    monkeypatch.setitem(sys.modules, "PySide6", qt if gui else None)
+    for name, there in (("PySide6", gui), ("pip", pip)):
+        module = types.ModuleType(name)
+        module.__spec__ = importlib.machinery.ModuleSpec(name, None)
+        monkeypatch.setitem(sys.modules, name, module if there else None)
     monkeypatch.delenv("APPIMAGE", raising=False)
     if appimage:
         monkeypatch.setenv("APPIMAGE", appimage)
 
 
 def fake_run(replies, calls, state=None):
-    """Like subprocess.run: records the command, answers (return code or exception, stdout, version left behind)."""
+    """Like subprocess.run: records the command (and its keyword arguments in run.kwargs), answers (return code or
+    exception, stdout, version left behind). stdout comes back only when it was captured as text."""
     answers = iter(replies)
 
     def run(cmd, **kwargs):
         calls.append(list(cmd))
+        run.kwargs.append(kwargs)
         rc, out, version = next(answers, (1, "", SAME))
         if isinstance(rc, Exception):
             raise rc
@@ -170,7 +183,8 @@ def fake_run(replies, calls, state=None):
         if rc and kwargs.get("check"):
             raise subprocess.CalledProcessError(rc, cmd)
         return types.SimpleNamespace(returncode=rc, stdout=out if kwargs.get("capture_output") and kwargs.get("text") else None,
-                               stderr="")
+                                     stderr="")
+    run.kwargs = []
     return run
 
 
@@ -180,69 +194,117 @@ def su():
 
 
 @pytest.mark.parametrize("gui", [True, False], ids=["gui", "plain"])
-@pytest.mark.parametrize("env, tool", [("pipx", "pipx"), ("system", "pipx"), ("pipx-without-pipx", "pip"), ("venv", "pip")])
+@pytest.mark.parametrize("env, tool", [
+    ("pipx", "pipx"), ("system", "pipx"), ("system-without-pipx", "pipx"), ("venv-without-pip", "pipx"),
+    ("venv-without-pip-and-pipx", "pipx"), ("pipx-without-pipx", "pip"), ("venv", "pip"), ("venv-without-pipx", "pip"),
+])
 def test_manual_command_by_environment(monkeypatch, tmp_path, env, tool, gui):
     set_world(monkeypatch, tmp_path, env, gui)
     spec = update_info.install_spec(gui)
     assert spec == GUI_SPEC if gui else "[gui]" not in spec and spec.endswith("@ git+https://github.com/taaderbe/linuxgamebench.git")
     expected = f'pipx install --force "{spec}"' if tool == "pipx" else f'/fake/bin/python -m pip install --upgrade "{spec}"'
     assert update_info.manual_command(gui) == expected == update_info.manual_command()  # None: what is installed
-    assert (update_info.in_pipx_env(), update_info.in_venv(), update_info.pipx_available()) == ENVS[env]
+    assert (update_info.in_pipx_env(), update_info.in_venv(), update_info.pipx_available(), update_info.has_pip()) == ENVS[env]
 
 
-@pytest.mark.parametrize("env, kind, command", [
-    ("venv", "pip", f'/fake/bin/python -m pip install --upgrade "{GUI_SPEC}"'),
-    ("pipx-without-pipx", "pip", f'/fake/bin/python -m pip install --upgrade "{GUI_SPEC}"'),
-    ("system", "pip", f'pipx install --force "{GUI_SPEC}"'),
+def test_python_path_with_a_space_stays_one_argument(monkeypatch, tmp_path):
+    set_world(monkeypatch, tmp_path, "venv")
+    monkeypatch.setattr(sys, "executable", "/home/my user/venv/bin/python")
+    assert shlex.split(update_info.manual_command(False))[:5] == ["/home/my user/venv/bin/python", "-m", "pip", "install", "--upgrade"]
+
+
+@pytest.mark.parametrize("env, command, missing", [
+    ("venv", f'/fake/bin/python -m pip install --upgrade "{GUI_SPEC}"', False),
+    ("pipx-without-pipx", f'/fake/bin/python -m pip install --upgrade "{GUI_SPEC}"', False),
+    ("system", f'pipx install --force "{GUI_SPEC}"', False),
+    ("venv-without-pip", f'pipx install --force "{GUI_SPEC}"', False),
+    ("system-without-pipx", f'pipx install --force "{GUI_SPEC}"', True),
+    ("venv-without-pip-and-pipx", f'pipx install --force "{GUI_SPEC}"', True),
 ])
-def test_install_without_pipx_gets_checked_command(monkeypatch, tmp_path, env, kind, command):
+def test_install_without_pipx_gets_checked_command(monkeypatch, tmp_path, env, command, missing):
     set_world(monkeypatch, tmp_path, env, gui=True)
-    how = update_instructions("https://linuxgamebench.com/api/v1", env={})
-    assert how.kind == kind and how.copy_text == command and command in how.text and how.open_url is None
+    how = update_instructions(API, env={})
+    assert how.kind == "pip" and how.copy_text == command and command in how.text and how.open_url is None
+    assert update_info.pipx_help(API) == HELP
+    assert how.text.endswith(HELP) if missing else "pipx is missing" not in how.text  # only a command that names pipx
+    assert "missing" not in how.copy_text  # the copy button holds the bare command
 
 
-CASES = {  # id: (environment, [(return code, version left behind)], commands run, outcome, AppImage path)
+# id: (environment, [(return code, version left behind)], commands run, outcome, AppImage path). Nothing to run
+# (AppImage, plain venv, system python): the gate stays closed (FAILED) where pipx is there, else the command goes on.
+APP = "/home/user/Apps/[beta]/LinuxGameBench-x86_64.AppImage"
+CASES = {
     "upgrade-lifts": ("pipx", [(0, TARGET)], "up", "UPDATED", None),
     "upgrade-fails-force-lifts": ("pipx", [(1, SAME), (0, TARGET)], "up force", "UPDATED", None),
     "upgrade-unchanged-force-lifts": ("pipx", [(0, SAME), (0, TARGET)], "up force", "UPDATED", None),
     "upgrade-still-older-force-lifts": ("pipx", [(0, "0.1.49"), (0, TARGET)], "up force", "UPDATED", None),
     "version-unreadable-force-lifts": ("pipx", [(0, NOT_READ), (0, TARGET)], "up force", "UPDATED", None),
     "newer-than-target-is-fine": ("pipx", [(0, "0.1.51")], "up", "UPDATED", None),
+    "partial-progress-is-updated": ("pipx", [(0, "0.1.49"), (0, "0.1.49")], "up force", "UPDATED", None),
     "both-fail": ("pipx", [(1, SAME), (2, SAME)], "up force", "FAILED", None),
     "both-succeed-version-stays": ("pipx", [(0, SAME), (0, SAME)], "up force", "FAILED", None),
-    "pipx-not-found": ("pipx", [(FileNotFoundError("pipx"), SAME)] * 2, "up force", "MANUAL", None),
+    "pipx-not-found": ("pipx", [(FileNotFoundError(2, "No such file or directory", "pipx"), SAME)] * 2, "up force", "MANUAL", None),
     "no-pipx-pip-lifts": ("pipx-without-pipx", [(0, TARGET)], "pip", "UPDATED", None),
+    "no-pipx-pip-partial-progress": ("pipx-without-pipx", [(0, "0.1.49")], "pip", "UPDATED", None),
     "no-pipx-pip-fails": ("pipx-without-pipx", [(1, SAME)], "pip", "MANUAL", None),
     "no-pipx-pip-unchanged": ("pipx-without-pipx", [(0, SAME)], "pip", "MANUAL", None),
-    "plain-venv-runs-nothing": ("venv", [], "", "MANUAL", None),
-    "outside-venv-runs-nothing": ("system", [], "", "MANUAL", None),
-    "appimage-despite-pipx": ("pipx", [], "", "MANUAL", "/a/LGB.AppImage"),
+    "plain-venv-runs-nothing": ("venv", [], "", "FAILED", None),
+    "plain-venv-without-pipx": ("venv-without-pipx", [], "", "MANUAL", None),
+    "plain-venv-without-pip-and-pipx": ("venv-without-pip-and-pipx", [], "", "MANUAL", None),
+    "outside-venv-runs-nothing": ("system", [], "", "FAILED", None),
+    "outside-venv-without-pipx": ("system-without-pipx", [], "", "MANUAL", None),
+    "appimage-despite-pipx": ("pipx", [], "", "FAILED", APP),
+    "appimage-without-pipx": ("system-without-pipx", [], "", "MANUAL", APP),
 }
+
+
+def run_update(monkeypatch, tmp_path, su, env, steps, gui=False, appimage=None, old=OLD):
+    """perform_update in the faked world, 40 columns wide; returns (result, commands, their keyword arguments,
+    output, version left behind)."""
+    from rich.console import Console
+    set_world(monkeypatch, tmp_path, env, gui, appimage)
+    calls, state = [], {"version": old}
+    runner = fake_run([(rc, "", v) for rc, v in steps], calls, state)
+    monkeypatch.setattr(subprocess, "run", runner)
+    monkeypatch.setattr(su, "installed_version", lambda: state["version"] or None)
+    monkeypatch.setattr(su, "__version__", old)
+    console = Console(file=io.StringIO(), width=40)
+    result = su.perform_update(TARGET, console, API)
+    return result, calls, runner.kwargs, console.file.getvalue(), state["version"]
 
 
 @pytest.mark.parametrize("gui", [False, True], ids=["plain", "gui"])
 @pytest.mark.parametrize("case", CASES)
 def test_perform_update(monkeypatch, tmp_path, su, case, gui):
-    from rich.console import Console
     env, steps, commands, outcome, appimage = CASES[case]
-    set_world(monkeypatch, tmp_path, env, gui, appimage)
-    calls, state = [], {"version": OLD}
-    monkeypatch.setattr(subprocess, "run", fake_run([(rc, "", v) for rc, v in steps], calls, state))
-    monkeypatch.setattr(su, "installed_version", lambda: state["version"] or None)
-    console = Console(file=io.StringIO(), width=40)
-    result = su.perform_update(TARGET, console, "https://linuxgamebench.com/api/v1")
+    result, calls, kwargs, out, left = run_update(monkeypatch, tmp_path, su, env, steps, gui, appimage)
     spec = GUI_SPEC if gui else update_info.install_spec(False)
     command = {"up": UP, "force": ["pipx", "install", "--force", spec],
                "pip": ["/fake/bin/python", "-m", "pip", "install", "--upgrade", spec]}
-    out = console.file.getvalue()
+    partial = outcome == "UPDATED" and left < TARGET  # the server is a release ahead of GitHub
     assert result == getattr(su, outcome)
     assert calls == [command[name] for name in commands.split()]
     assert not any("uninstall" in part for call in calls for part in call)
-    assert outcome == "UPDATED" or "Update complete" not in out
-    if appimage:  # the download instructions, whole: the path and the link are not folded at 40 columns
+    assert not any(k.get("capture_output") or k.get("stdout") or k.get("stderr") for k in kwargs)  # pipx talks to the person
+    assert ("Updating" in out) == bool(commands)
+    assert all(f"Could not run pipx: {rc}" in out for call, (rc, _) in zip(calls, steps) if isinstance(rc, OSError))  # "[Errno 2]"
+    assert ("Update complete" in out) == (outcome == "UPDATED" and not partial)
+    assert (f"Updated to {left}, {TARGET} is not available yet." in out) == partial
+    assert ("Update did not finish" in out) == (bool(commands) and outcome != "UPDATED")
+    assert ("Update with this command" in out) == (outcome != "UPDATED" and not appimage)  # and then nothing was shown
+    if appimage:  # the download instructions, whole: the path ([beta] is no tag) and the link are not folded at 40 columns
         assert appimage in out and "https://linuxgamebench.com/faq.html#install-gui" in out and "pipx" not in out
     elif outcome != "UPDATED":  # the whole hand command, [gui] not eaten as a rich tag, no line break inside
         assert update_info.manual_command(gui) in out
+        assert (HELP in out) == (update_info.manual_command(gui).startswith("pipx") and not ENVS[env][2])
+
+
+@pytest.mark.parametrize("old, steps, shown", [
+    ("1.0[/dim]", [(0, SAME)] * 2, "Update did not finish: installed 1.0[/dim], need 0.1.50."),
+    (OLD, [(0, "0.1.49[/dim]")] * 2, "Updated to 0.1.49[/dim], 0.1.50 is not available yet."),
+], ids=["not-finished", "partial-progress"])
+def test_versions_with_brackets_are_printed_as_they_are(monkeypatch, tmp_path, su, old, steps, shown):
+    assert shown in run_update(monkeypatch, tmp_path, su, "pipx", steps, old=old)[3]  # markup=False: no MarkupError
 
 
 @pytest.mark.parametrize("reply, version", [
@@ -251,9 +313,24 @@ def test_perform_update(monkeypatch, tmp_path, su, case, gui):
 ], ids=["version", "interpreter-failed", "empty-answer", "no-interpreter", "hangs"])
 def test_installed_version_asks_a_new_interpreter(monkeypatch, su, reply, version):
     calls = []
-    monkeypatch.setattr(subprocess, "run", fake_run([reply], calls))
+    monkeypatch.setattr(subprocess, "run", runner := fake_run([reply], calls))
     assert su.installed_version() == version
-    assert len(calls) == 1  # this process still holds the old code, so it asks a subprocess
+    assert [c[0] for c in calls] == [sys.executable] and "timeout" in runner.kwargs[0]  # this process holds the old code
+
+
+def test_installed_version_of_a_real_installation(monkeypatch, tmp_path, su):
+    dist = tmp_path / "linux_game_benchmark-9.9.9.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: linux-game-benchmark\nVersion: 9.9.9\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path), os.environ.get("PYTHONPATH", "")]))
+    assert su.installed_version() == "9.9.9"  # a real new interpreter reads the metadata on disk
+
+
+def test_update_info_imports_without_qt():
+    """The CLI imports it: with PySide6 not importable it must still load, and has_gui() is False."""
+    code = "import sys; sys.modules['PySide6'] = None; from linux_game_benchmark.gui import update_info as u; print(u.has_gui())"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[2])
+    assert (done.returncode, done.stdout.strip()) == (0, "False"), done.stderr
 
 
 @pytest.fixture
@@ -265,7 +342,7 @@ def cli_world(monkeypatch, su):
         calls = []
 
         def perform_update(target, console, api_base_url):
-            calls.append(target)
+            calls.append((target, api_base_url))
             return getattr(su, outcome)
         monkeypatch.setattr("linux_game_benchmark.api.client.check_for_updates", lambda: newer)
         monkeypatch.setattr(cli.typer, "confirm", lambda *args, **kwargs: answer)
@@ -278,7 +355,7 @@ def cli_world(monkeypatch, su):
     ("0.1.50", True, "UPDATED", 0), ("0.1.50", True, "FAILED", 0), ("0.1.50", True, "MANUAL", None),
     ("0.1.50", False, "UPDATED", 1), (None, True, "UPDATED", None),
 ], ids=["updated-ends", "failed-ends", "manual-goes-on", "declined-ends-with-1", "nothing-newer"])
-def test_upload_gate(cli_world, newer, answer, outcome, exit_code):
+def test_upload_gate(cli_world, capsys, newer, answer, outcome, exit_code):
     cli, setup = cli_world
     calls = setup(newer, answer, outcome)
     if exit_code is None:
@@ -287,7 +364,9 @@ def test_upload_gate(cli_world, newer, answer, outcome, exit_code):
         with pytest.raises(cli.typer.Exit) as stop:
             cli.require_latest_version()
         assert stop.value.exit_code == exit_code
-    assert calls == ([newer] if newer and answer else [])
+    performed = bool(newer and answer)
+    assert calls == ([(newer, settings.API_BASE_URL)] if performed else [])
+    assert ("Please run the command again" in capsys.readouterr().out) == (performed and outcome == "UPDATED")
 
 
 @pytest.mark.parametrize("answer, outcome, runs", [
@@ -300,4 +379,4 @@ def test_start_check_only_updated_ends_the_command(monkeypatch, cli_world, answe
     monkeypatch.setattr("linux_game_benchmark.api.auth.logout", lambda: (True, "LOGGED-OUT"))
     result = CliRunner().invoke(cli.app, ["logout"])
     assert result.exit_code == 0 and ("LOGGED-OUT" in result.output) == runs
-    assert calls == (["0.1.50"] if answer else [])
+    assert calls == ([("0.1.50", settings.API_BASE_URL)] if answer else [])
