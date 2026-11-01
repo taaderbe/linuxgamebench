@@ -5,8 +5,8 @@ AppImage and replace their file. The AppImage runtime sets $APPIMAGE to the
 path of the running file, which is how we tell the two apart.
 
 Everything else depends on where the program runs: pipx marks its environments
-with pipx_metadata.json, any other venv only updates through its own pip, and
-outside a venv pipx is the supported way. Must stay importable without Qt.
+with pipx_metadata.json, any other venv updates through its own pip if it has
+one, and otherwise pipx is the supported way. Must stay importable without Qt.
 """
 
 import importlib.util

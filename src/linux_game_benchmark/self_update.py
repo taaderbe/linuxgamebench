@@ -17,7 +17,6 @@ import subprocess
 import sys
 from typing import Optional
 
-from linux_game_benchmark import __version__
 from linux_game_benchmark.api.client import _is_newer_version
 from linux_game_benchmark.gui.update_info import (
     PACKAGE,
@@ -71,8 +70,10 @@ def perform_update(target: str, console, api_base_url: str) -> str:
     else:
         steps = []
 
+    before = None
     if steps:
         console.print("[dim]Updating...[/dim]")
+        before = installed_version()
     found = None
     pipx_ran = False
     for step in steps:
@@ -87,8 +88,8 @@ def perform_update(target: str, console, api_base_url: str) -> str:
             return UPDATED
 
     # The server can be a release ahead of GitHub: the files are swapped all the same, this process must stop
-    if found is not None and found != __version__:
-        console.print(f"Updated to {found}, {target} is not available yet.", markup=False, soft_wrap=True)
+    if found is not None and found != before:
+        console.print(f"Installed {found}, {target} is not available yet.", markup=False, soft_wrap=True)
         return UPDATED
 
     if steps:
