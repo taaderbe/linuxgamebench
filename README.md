@@ -160,7 +160,7 @@ pipx upgrade linux-game-benchmark
 pipx inject linux-game-benchmark PySide6
 ```
 
-If an upgrade ever fails, a clean reinstall works too: `pipx uninstall linux-game-benchmark`, then the install command for your distribution above.
+If an upgrade ever fails, run: `pipx install --force "linux-game-benchmark[gui] @ git+https://github.com/taaderbe/linuxgamebench.git"`
 
 ### Install from Source (Development)
 
