@@ -112,6 +112,7 @@ class BenchmarkAPIClient:
         require_auth: bool = True,
         device_state: Optional[Dict[str, Any]] = None,
         non_steam: bool = False,
+        scheduler_checked: bool = False,
     ) -> UploadResult:
         """
         Upload a benchmark result to the server.
@@ -123,6 +124,8 @@ class BenchmarkAPIClient:
             system_info: System information dict with gpu, cpu, os, etc.
             metrics: Performance metrics dict with fps_avg, fps_1low, etc.
             require_auth: If True, verify auth before upload. Default True.
+            scheduler_checked: True if sched-ext was measured for this run, so no
+                scheduler means the default scheduler instead of unknown.
 
         Returns:
             UploadResult with success status and URL if successful.
@@ -181,6 +184,8 @@ class BenchmarkAPIClient:
             payload["device_state"] = device_state          # Steam Deck: power source, battery, TDP, display, versions
         if non_steam:
             payload["non_steam"] = True                      # a shortcut added to Steam: no app id, own game on the server
+        if scheduler_checked:
+            payload["scheduler_checked"] = True              # top-level: the server's system object takes text only
 
         try:
             with httpx.Client(timeout=self.timeout) as client:
@@ -347,6 +352,7 @@ def upload_benchmark(
     mangohud_log_compressed: Optional[str] = None,
     comment: Optional[str] = None,
     game_settings: Optional[Dict[str, str]] = None,
+    scheduler_checked: bool = False,
 ) -> UploadResult:
     """
     Upload a benchmark result.
@@ -364,6 +370,7 @@ def upload_benchmark(
         mangohud_log_compressed=mangohud_log_compressed,
         comment=comment,
         game_settings=game_settings,
+        scheduler_checked=scheduler_checked,
     )
 
 

@@ -296,13 +296,16 @@ class AnalyzeWorker(QThread):
         try:
             from linux_game_benchmark.analysis.metrics import FrametimeAnalyzer
             from linux_game_benchmark.steam.proton_detect import detect_proton
-            # Proton build first - the game (and its prefix) is still running
+            from linux_game_benchmark.system.hardware_info import detect_sched_ext
+            # Proton build and scheduler first - the game (and its prefix) is still running
             proton = detect_proton(self._app_id, since=self._session_start)
+            scheduler = detect_sched_ext()
             analyzer = FrametimeAnalyzer(self._log_path)
             metrics = analyzer.analyze()
             # Attach raw frametimes for upload (server needs them)
             metrics["_frametimes"] = getattr(analyzer, "frametimes", [])
             metrics["_proton"] = proton
+            metrics["_scheduler"] = scheduler
             self.finished.emit(metrics)
         except Exception as e:
             self.error.emit(str(e))

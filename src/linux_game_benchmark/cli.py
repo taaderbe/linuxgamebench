@@ -1716,6 +1716,7 @@ def benchmark(
                             mangohud_log_compressed=mangohud_log_compressed,
                             comment=comment if comment else None,
                             game_settings=game_settings if game_settings else None,
+                            scheduler_checked=True,
                         )
                     if result.success:
                         console.print(f"[bold green]✓ Uploaded![/bold green]")
@@ -1795,6 +1796,7 @@ def benchmark(
                                     mangohud_log_compressed=mangohud_log_compressed,
                                     comment=comment if comment else None,
                                     game_settings=game_settings if game_settings else None,
+                                    scheduler_checked=True,
                                 )
                                 if result.success:
                                     if upload_anonymous:

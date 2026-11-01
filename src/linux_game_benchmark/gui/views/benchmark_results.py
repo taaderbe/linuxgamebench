@@ -292,7 +292,7 @@ class BenchmarkResults(QWidget):
             "gpu_driver": si.get("gpu", {}).get("driver_version"),
             "vulkan": si.get("gpu", {}).get("vulkan_version"),
             "ram_gb": int(si.get("ram", {}).get("total_gb", 0)),
-            "scheduler": si.get("scheduler"),
+            "scheduler": self._metrics.get("_scheduler"),
             "gpu_device_id": si.get("gpu", {}).get("device_id"),
             "gpu_lspci_raw": si.get("gpu", {}).get("lspci_raw"),
             # Detected by AnalyzeWorker right after recording (game still running)
@@ -351,6 +351,7 @@ class BenchmarkResults(QWidget):
             "mangohud_log_compressed": mangohud_log_compressed,
             "comment": self._comment.text().strip() or None,
             "game_settings": game_settings if game_settings else None,
+            "scheduler_checked": "_scheduler" in self._metrics,
         }
 
         self._upload_worker = UploadWorker(upload_kwargs, parent=self)
