@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+import typer
 
 from linux_game_benchmark.api import client as api_client
 from linux_game_benchmark.api.client import BenchmarkAPIClient
@@ -242,6 +243,7 @@ CASES = {
     "upgrade-unchanged-force-lifts": ("pipx", [(0, SAME), (0, TARGET)], "up force", "UPDATED", None),
     "upgrade-still-older-force-lifts": ("pipx", [(0, "0.1.49"), (0, TARGET)], "up force", "UPDATED", None),
     "version-unreadable-force-lifts": ("pipx", [(0, NOT_READ), (0, TARGET)], "up force", "UPDATED", None),
+    "version-unreadable-after-all-steps": ("pipx", [(0, NOT_READ), (0, NOT_READ)], "up force", "NOT_UPDATED", None),
     "newer-than-target-is-fine": ("pipx", [(0, "0.1.51")], "up", "UPDATED", None),
     "partial-progress-is-updated": ("pipx", [(0, "0.1.49"), (0, "0.1.49")], "up force", "UPDATED", None),
     "step-back-is-updated": ("pipx", [(0, "0.1.47"), (0, "0.1.47")], "up force", "UPDATED", None),
@@ -352,8 +354,14 @@ def cli_world(monkeypatch, su):
         def perform_update(target, console, api_base_url):
             calls.append((target, api_base_url))
             return result
-        monkeypatch.setattr("linux_game_benchmark.api.client.check_for_updates", lambda: newer)
-        monkeypatch.setattr(cli.typer, "confirm", lambda *args, **kwargs: answer)
+        def says(value):  # an exception is raised, not returned: no terminal (Abort), server not reachable
+            def reply(*args, **kwargs):
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            return reply
+        monkeypatch.setattr("linux_game_benchmark.api.client.check_for_updates", says(newer))
+        monkeypatch.setattr(cli.typer, "confirm", says(answer))
         if outcome:
             monkeypatch.setattr(su, "perform_update", perform_update)
         return calls
@@ -363,7 +371,8 @@ def cli_world(monkeypatch, su):
 @pytest.mark.parametrize("newer, answer, outcome, exit_code", [
     ("0.1.50", True, "UPDATED", 0), ("0.1.50", True, "NOT_UPDATED", None),
     ("0.1.50", False, "UPDATED", 1), (None, True, "UPDATED", None),
-], ids=["updated-ends", "not-updated-goes-on", "declined-ends-with-1", "nothing-newer"])
+    ("0.1.50", typer.Abort(), "UPDATED", None), (ConnectionError("down"), True, "UPDATED", None),
+], ids=["updated-ends", "not-updated-goes-on", "declined-ends-with-1", "nothing-newer", "no-terminal", "server-unreachable"])
 def test_upload_gate(cli_world, capsys, newer, answer, outcome, exit_code):
     cli, setup = cli_world
     calls = setup(newer, answer, outcome)
@@ -373,7 +382,7 @@ def test_upload_gate(cli_world, capsys, newer, answer, outcome, exit_code):
         with pytest.raises(cli.typer.Exit) as stop:
             cli.require_latest_version()
         assert stop.value.exit_code == exit_code
-    performed = bool(newer and answer)
+    performed = isinstance(newer, str) and answer is True
     assert calls == ([(newer, settings.API_BASE_URL)] if performed else [])
     assert ("Please run the command again" in capsys.readouterr().out) == (performed and outcome == "UPDATED")
 
@@ -407,3 +416,20 @@ def test_start_check_only_updated_ends_the_command(monkeypatch, cli_world, answe
     result = CliRunner().invoke(cli.app, ["logout"])
     assert result.exit_code == 0 and ("LOGGED-OUT" in result.output) == runs
     assert calls == ([("0.1.50", settings.API_BASE_URL)] if answer else [])
+
+
+@pytest.mark.parametrize("answer, outcome, exit_code", [
+    (False, "UPDATED", 1), (True, "NOT_UPDATED", 5), (True, "UPDATED", 0),
+], ids=["declined", "not-updated-goes-on", "updated"])
+def test_benchmark_asks_the_gate_before_anything_else(monkeypatch, cli_world, answer, outcome, exit_code):
+    """lgb benchmark itself calls the gate. The MangoHud check right after it ends with 5: the run went on."""
+    from typer.testing import CliRunner
+    cli, setup = cli_world
+    calls = setup("0.1.50", answer, outcome)
+    monkeypatch.setattr(cli.app.registered_callback, "callback", lambda: None)  # not the start-up check: the gate asks
+
+    def run_goes_on():
+        raise cli.typer.Exit(5)
+    monkeypatch.setattr("linux_game_benchmark.mangohud.manager.check_mangohud_installation", run_goes_on)
+    assert CliRunner().invoke(cli.app, ["benchmark", "1"]).exit_code == exit_code
+    assert len(calls) == int(answer)

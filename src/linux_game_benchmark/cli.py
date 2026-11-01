@@ -231,7 +231,7 @@ def require_latest_version() -> None:
                 f"\n[bold red]Update required![/bold red] "
                 f"v{new_version} available [dim](current: v{__version__})[/dim]"
             )
-            console.print("[dim]Upload requires latest version for data quality.[/dim]\n")
+            console.print("[dim]Uploads should use the latest version for data quality.[/dim]\n")
 
             if typer.confirm("Update now?", default=True):
                 from linux_game_benchmark.config.settings import settings
