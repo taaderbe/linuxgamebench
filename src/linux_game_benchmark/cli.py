@@ -218,9 +218,10 @@ def require_latest_version() -> None:
     Require latest client version for upload commands.
 
     Checks server version and forces update if outdated.
-    Exits if user declines update.
+    Exits if user declines update, and after an update that ran (updated or
+    failed). When nothing could be run here (AppImage, pip/venv) the user got
+    the instructions and the command continues, as it always did without pipx.
     """
-    import subprocess
     from linux_game_benchmark.api.client import check_for_updates
 
     try:
@@ -233,16 +234,14 @@ def require_latest_version() -> None:
             console.print("[dim]Upload requires latest version for data quality.[/dim]\n")
 
             if typer.confirm("Update now?", default=True):
-                console.print("[dim]Updating...[/dim]")
-                try:
-                    subprocess.run(["pipx", "uninstall", "linux-game-benchmark"], check=True)
-                    subprocess.run(["pipx", "install", "git+https://github.com/taaderbe/linuxgamebench.git"], check=True)
-                    console.print("[green]Update complete![/green]")
+                from linux_game_benchmark.config.settings import settings
+                from linux_game_benchmark.self_update import FAILED, UPDATED, perform_update
+
+                result = perform_update(new_version, console, settings.API_BASE_URL)
+                if result == UPDATED:
                     console.print("[yellow]Please run the command again.[/yellow]")
-                except subprocess.CalledProcessError as e:
-                    console.print(f"[red]Update failed: {e}[/red]")
-                    console.print("[dim]Try manually: pipx upgrade linux-game-benchmark[/dim]")
-                raise typer.Exit(0)
+                if result in (UPDATED, FAILED):
+                    raise typer.Exit(0)
             else:
                 console.print("[red]Upload requires latest version. Exiting.[/red]")
                 raise typer.Exit(1)
@@ -281,7 +280,6 @@ def main(
     # Check for updates
     try:
         from linux_game_benchmark.api.client import check_for_updates
-        import subprocess
         new_version = check_for_updates()
         if new_version:
             console.print(
@@ -289,11 +287,11 @@ def main(
                 f"[dim](current: v{__version__})[/dim]"
             )
             if typer.confirm("Do you want to update now?", default=True):
-                console.print("[dim]Updating...[/dim]")
-                subprocess.run(["pipx", "uninstall", "linux-game-benchmark"], check=True)
-                subprocess.run(["pipx", "install", "git+https://github.com/taaderbe/linuxgamebench.git"], check=True)
-                console.print("[green]Update complete![/green]")
-                raise typer.Exit()
+                from linux_game_benchmark.config.settings import settings
+                from linux_game_benchmark.self_update import UPDATED, perform_update
+
+                if perform_update(new_version, console, settings.API_BASE_URL) == UPDATED:
+                    raise typer.Exit()
             console.print()
     except typer.Exit:
         raise

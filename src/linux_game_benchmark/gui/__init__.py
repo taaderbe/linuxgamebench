@@ -1,6 +1,7 @@
 """PySide6 GUI for Linux Game Benchmark.
 
-Optional GUI frontend. Install with: pip install linux-game-benchmark[gui]
+Optional GUI frontend. Install with:
+pipx install --force "linux-game-benchmark[gui] @ git+https://github.com/taaderbe/linuxgamebench.git"
 """
 
 import sys
@@ -12,10 +13,11 @@ def launch():
         from PySide6 import QtWidgets  # noqa: F401
     except ImportError as e:
         if isinstance(e, ModuleNotFoundError) and (e.name or "").split(".")[0] == "PySide6":
+            from linux_game_benchmark.gui.update_info import manual_command
+
             print(
                 "ERROR: PySide6 is not installed.\n"
-                "Install it with: pip install linux-game-benchmark[gui]\n"
-                "Or: pip install PySide6"
+                f"Install it with: {manual_command(gui=True)}"
             )
         else:
             # PySide6 is there (always in the AppImage), but Qt cannot load a system library - saying "not

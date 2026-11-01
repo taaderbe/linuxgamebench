@@ -1,30 +1,69 @@
-"""How to update this installation - pipx install vs. AppImage download.
+"""How to update this installation - pipx, pip or AppImage download.
 
 AppImage users can't run `pipx upgrade`: they have to download the new
 AppImage and replace their file. The AppImage runtime sets $APPIMAGE to the
 path of the running file, which is how we tell the two apart.
+
+Everything else depends on where the program runs: pipx marks its environments
+with pipx_metadata.json, any other venv only updates through its own pip, and
+outside a venv pipx is the supported way. Must stay importable without Qt.
 """
 
+import importlib.util
 import os
+import shlex
+import shutil
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Mapping, Optional
 
-PIPX_COMMAND = "pipx upgrade linux-game-benchmark"
+PACKAGE = "linux-game-benchmark"
+REPO_URL = "git+https://github.com/taaderbe/linuxgamebench.git"
+PIPX_COMMAND = f"pipx upgrade {PACKAGE}"
 
 
 @dataclass
 class UpdateInstructions:
-    kind: str                         # "appimage" or "pipx"
+    kind: str                         # "appimage", "pipx" or "pip" (nothing we can run, see copy_text)
     text: str                         # shown under the message
     button: str                       # label of the action button
     open_url: Optional[str] = None    # appimage: page to open
-    copy_text: Optional[str] = None   # pipx: command to copy
+    copy_text: Optional[str] = None   # pipx, pip: command to copy
 
 
 def site_url(api_base_url: str) -> str:
     """https://linuxgamebench.com/api/v1 -> https://linuxgamebench.com"""
     base = api_base_url.rstrip("/")
     return base[: -len("/api/v1")] if base.endswith("/api/v1") else base
+
+
+def install_spec(gui: bool) -> str:
+    return f"{PACKAGE}[gui] @ {REPO_URL}" if gui else f"{PACKAGE} @ {REPO_URL}"
+
+
+def has_gui() -> bool:
+    return importlib.util.find_spec("PySide6") is not None
+
+
+def in_pipx_env() -> bool:
+    return Path(sys.prefix, "pipx_metadata.json").is_file()
+
+
+def in_venv() -> bool:
+    return sys.prefix != sys.base_prefix
+
+
+def pipx_available() -> bool:
+    return shutil.which("pipx") is not None
+
+
+def manual_command(gui: Optional[bool] = None) -> str:
+    """The command a person types to get the current version; gui=None keeps what is installed."""
+    spec = install_spec(has_gui() if gui is None else gui)
+    if (in_pipx_env() and pipx_available()) or not in_venv():
+        return f'pipx install --force "{spec}"'
+    return f'{shlex.quote(sys.executable)} -m pip install --upgrade "{spec}"'
 
 
 def update_instructions(api_base_url: str, env: Optional[Mapping[str, str]] = None) -> UpdateInstructions:
@@ -39,9 +78,17 @@ def update_instructions(api_base_url: str, env: Optional[Mapping[str, str]] = No
             button="Open Download Page",
             open_url=f"{site_url(api_base_url)}/faq.html#install-gui",
         )
+    if in_pipx_env() and pipx_available():
+        return UpdateInstructions(
+            kind="pipx",
+            text=f"Run:  {PIPX_COMMAND}",
+            button="Copy Update Command",
+            copy_text=PIPX_COMMAND,
+        )
+    command = manual_command()
     return UpdateInstructions(
-        kind="pipx",
-        text=f"Run:  {PIPX_COMMAND}",
+        kind="pip",
+        text=f"Run:  {command}",
         button="Copy Update Command",
-        copy_text=PIPX_COMMAND,
+        copy_text=command,
     )
