@@ -7,6 +7,7 @@
 """
 import builtins
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -115,10 +116,14 @@ QT_HELP = ("A system library Qt needs is missing", "sudo apt install libgl1 libe
 ], ids=["pyside6-missing", "pyside6-submodule-missing", "system-library", "system-library-with-name",
         "other-module-missing", "module-without-name"])
 def test_gui_import_failure(monkeypatch, capsys, error, pyside_missing):
+    if pyside_missing:  # then has_gui() is False, and the command must name [gui] all the same
+        monkeypatch.setitem(sys.modules, "PySide6", None)
     _launch_with_import_error(monkeypatch, error)
     out = capsys.readouterr().out
     if pyside_missing:
         assert "PySide6 is not installed" in out and "could not start" not in out
+        assert "[gui] @ git+https://github.com/taaderbe/linuxgamebench.git" in out  # a command that works
+        assert "pip install linux-game-benchmark[gui]" not in out  # the package is not on PyPI
     else:
         assert "not installed" not in out and str(error) in out
         for part in QT_HELP:
