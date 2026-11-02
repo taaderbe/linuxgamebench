@@ -8,6 +8,10 @@ For integration/E2E tests, see the server repository:
 https://github.com/taaderbe/linuxgamebenchserver
 """
 
+import shutil
+import subprocess
+import types
+
 import pytest
 from pathlib import Path
 
@@ -45,6 +49,47 @@ def sample_benchmark_result() -> dict:
         "resolution": "FHD",
         "duration_seconds": 120,
     }
+
+
+# =============================================================================
+# Update tests: nothing outside tmp, nothing from the network, no real signature key
+# =============================================================================
+
+@pytest.fixture
+def lgb_home(monkeypatch, tmp_path):
+    """HOME, config and data folders under tmp, no update variable set, and the prod stage on a closed local port: whatever
+    slips through reaches nothing. Settings binds CONFIG_DIR when it is imported, so the class attributes are moved."""
+    from linux_game_benchmark.config.settings import Settings
+    config = tmp_path / "config"
+    for name in ("LGB_STAGE", "LGB_API_URL", "LGB_NO_AUTOUPDATE", "LGB_UPDATED_TO", "LGB_CONFIG_DIR", "APPIMAGE", "INVOCATION_ID"):
+        monkeypatch.setenv(name, "")      # recorded first, so that what a test sets itself is gone again afterwards
+        monkeypatch.delenv(name)
+    (tmp_path / "home").mkdir()
+    for name, path in (("HOME", tmp_path / "home"), ("XDG_CONFIG_HOME", config), ("XDG_DATA_HOME", tmp_path / "xdg-data"),
+                       ("LGB_DATA_DIR", tmp_path / "data")):
+        monkeypatch.setenv(name, str(path))
+    for attr, path in (("CONFIG_DIR", config), ("AUTH_FILE", config / "auth.json"), ("CONFIG_FILE", config / "config.json")):
+        monkeypatch.setattr(Settings, attr, path)
+    monkeypatch.setitem(Settings.STAGES, "prod", "http://127.0.0.1:9/api/v1")
+    return tmp_path
+
+
+@pytest.fixture(scope="session")
+def signer(tmp_path_factory):
+    """Two throw-away ed25519 keys ("a" and "b") and `ssh-keygen -Y sign`: the only signatures a test makes."""
+    assert shutil.which("ssh-keygen"), "ssh-keygen is needed to make real signatures"
+    folder = tmp_path_factory.mktemp("keys")
+    for name in "ab":
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(folder / name)], check=True, timeout=30)
+
+    def sign(data, key="a", namespace="lgb-appimage", *options):
+        return subprocess.run(["ssh-keygen", "-Y", "sign", "-n", namespace, *options, "-f", str(folder / key)], input=data,
+                              capture_output=True, check=True, timeout=30).stdout.decode()
+
+    def pub(key="a"):                     # the form PUBLIC_KEY has: type and key, no comment
+        return " ".join((folder / f"{key}.pub").read_text().split()[:2])
+
+    return types.SimpleNamespace(sign=sign, pub=pub, folder=folder)
 
 
 # =============================================================================

@@ -4,6 +4,7 @@ Each worker runs a single backend operation off the main thread and emits
 signals with the result. Workers are one-shot: create, connect, start().
 """
 
+import io
 from pathlib import Path
 from typing import Optional
 
@@ -131,6 +132,40 @@ class UpdateCheckWorker(QThread):
             self.finished.emit(result)
         except Exception:
             self.finished.emit(None)
+
+
+class AppImageUpdateWorker(QThread):
+    """Download, check and swap the AppImage; a benchmark that starts cancels it (autoupdate.CANCEL)."""
+    finished = Signal(object)  # autoupdate.Result
+
+    def __init__(self, target: str, parent=None):
+        super().__init__(parent)
+        self._target = target
+
+    def run(self):
+        from linux_game_benchmark import autoupdate
+        self.finished.emit(autoupdate.update_appimage(self._target, autoupdate.CANCEL))
+
+
+class PipxUpdateWorker(QThread):
+    """Update through pipx; returns what self_update.perform_update found."""
+    finished = Signal(str)
+
+    def __init__(self, target: str, parent=None):
+        super().__init__(parent)
+        self._target = target
+
+    def run(self):
+        from rich.console import Console
+
+        from linux_game_benchmark import autoupdate, self_update
+        from linux_game_benchmark.config.settings import settings
+        self_update.STOP.clear()
+        try:
+            outcome = autoupdate.update_pipx(self._target, Console(file=io.StringIO()), settings.API_BASE_URL)
+        except Exception:
+            outcome = self_update.NOT_UPDATED
+        self.finished.emit(outcome)
 
 
 # --- Benchmark Workers ---

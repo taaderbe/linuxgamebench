@@ -11,10 +11,17 @@ would leave nothing to run. `--force` keeps the old version when it fails.
 
 Success is what a fresh interpreter reports: the exit status says nothing (an
 unchanged `pipx upgrade` exits 0) and the running process stays on the old code.
+
+The steps run without anyone watching (autoupdate.py), so each has its own process group and all of them share a time
+limit: when it is over, SIGINT goes to the whole group (pip rolls back on it), SIGKILL after GRACE_SECONDS.
 """
 
+import os
+import signal
 import subprocess
 import sys
+import threading
+import time
 from typing import Optional
 
 from linux_game_benchmark.api.client import _is_newer_version
@@ -31,6 +38,9 @@ from linux_game_benchmark.gui.update_info import (
 
 UPDATED = "updated"  # the installed files changed, this process is out of date
 NOT_UPDATED = "not_updated"  # no new version: the user got the instructions, the command goes on
+UPDATE_TIMEOUT = 240  # seconds for all steps together
+GRACE_SECONDS = 30  # what a step gets to clean up after SIGINT
+STOP = threading.Event()  # the GUI's Cancel button: ends the running step like the time limit does
 
 
 def installed_version() -> Optional[str]:
@@ -45,6 +55,50 @@ def installed_version() -> Optional[str]:
     return result.stdout.strip() or None
 
 
+def show_manual(console, api_base_url: str, gui: Optional[bool] = None) -> None:
+    """What a person can do by hand."""
+    how = update_instructions(api_base_url)
+    if how.kind == "appimage":
+        console.print(how.text, markup=False, soft_wrap=True)
+        console.print(how.open_url, markup=False, soft_wrap=True)
+        return
+    command = manual_command(gui)
+    console.print("Update with this command:")
+    console.print(command, markup=False, soft_wrap=True)
+    if pipx_missing(command):
+        console.print(pipx_help(api_base_url), markup=False, soft_wrap=True)
+
+
+def _end_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGINT)
+        try:
+            process.wait(GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+    except ProcessLookupError:
+        pass
+
+
+def _run_step(step: list, deadline: float) -> bool:
+    """Run one step in its own process group; False when it had to be ended. In its own session it gets no Ctrl+C from the
+    terminal, so that is passed on."""
+    process = subprocess.Popen(step, start_new_session=True)
+    try:
+        while time.monotonic() < deadline and not STOP.is_set():
+            try:
+                process.wait(0.2)
+                return True
+            except subprocess.TimeoutExpired:
+                pass
+    except KeyboardInterrupt:
+        _end_group(process)
+        raise
+    _end_group(process)
+    return False
+
+
 def perform_update(target: str, console, api_base_url: str) -> str:
     """Update to `target` as far as this installation allows; returns UPDATED or NOT_UPDATED.
 
@@ -53,13 +107,11 @@ def perform_update(target: str, console, api_base_url: str) -> str:
     """
     how = update_instructions(api_base_url)
     if how.kind == "appimage":
-        console.print(how.text, markup=False, soft_wrap=True)
-        console.print(how.open_url, markup=False, soft_wrap=True)
+        show_manual(console, api_base_url)
         return NOT_UPDATED
 
     # Decided up front: the steps replace the environment this process runs from
     gui = has_gui()
-    command = manual_command(gui)
     spec = install_spec(gui)
     if how.kind == "pipx":
         steps = [["pipx", "upgrade", PACKAGE], ["pipx", "install", "--force", spec]]
@@ -73,15 +125,19 @@ def perform_update(target: str, console, api_base_url: str) -> str:
         console.print("[dim]Updating...[/dim]")
         before = installed_version()
     found = None
+    deadline = time.monotonic() + UPDATE_TIMEOUT
     for step in steps:
+        ended = False
         try:
-            subprocess.run(step)
+            ended = not _run_step(step, deadline)
         except OSError as e:
             console.print(f"Could not run {step[0]}: {e}", markup=False, soft_wrap=True)
         found = installed_version()
         if found is not None and not _is_newer_version(target, found):
             console.print("[green]Update complete![/green]")
             return UPDATED
+        if ended:
+            break
 
     # The server can be a release ahead of GitHub: the files are swapped all the same, this process must stop
     if found is not None and found != before:
@@ -91,8 +147,5 @@ def perform_update(target: str, console, api_base_url: str) -> str:
     if steps:
         console.print(f"Update did not finish: installed {found or 'unknown'}, need {target}.",
                       markup=False, soft_wrap=True, style="yellow")
-    console.print("Update with this command:")
-    console.print(command, markup=False, soft_wrap=True)
-    if pipx_missing(command):
-        console.print(pipx_help(api_base_url), markup=False, soft_wrap=True)
+    show_manual(console, api_base_url, gui)
     return NOT_UPDATED

@@ -17,7 +17,7 @@ Measures FPS, stutter, frame pacing and more using MangoHud.
 - Multi-system comparison (compare different GPUs/CPUs)
 - Upload to community database at [linuxgamebench.com](https://linuxgamebench.com) - right after the upload you see where your PC stands ("Faster than 72% of 14 other setups")
 - Command line, **GUI** and a portable **AppImage**
-- Automatic update notifications
+- Automatic updates
 
 ## What you get on linuxgamebench.com
 
@@ -80,7 +80,7 @@ sudo dnf install mangohud vulkan-tools fuse3 xcb-util-cursor xcb-util-wm xcb-uti
 sudo zypper install mangohud vulkan-tools fuse3 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xkb1 libxkbcommon-x11-0
 ```
 
-Requirements: glibc >= 2.28 (Ubuntu 20.04+, Debian 11+, Fedora 36+). To update, download the new AppImage and replace the file (the app tells you when a new version is out).
+Requirements: glibc >= 2.28 (Ubuntu 20.04+, Debian 11+, Fedora 36+). Updates come by themselves, see [Updates](#updates).
 
 ### Arch Linux / CachyOS (Recommended)
 
@@ -170,7 +170,17 @@ The GUI provides the same features as the CLI: scan games, configure settings, r
 
 ![Linux Game Bench GUI](docs/gui-screenshot.png)
 
-### Update to Latest Version
+### Updates
+
+Updates come by themselves, and a benchmark never waits for one:
+
+- **AppImage:** a new version downloads in the background, its signature is checked, and it is active on the next start. If the file cannot be replaced, the app shows the download link.
+- **pipx:** `lgb benchmark` and `lgb-gui` update when they start and go on in the new version.
+- **Steam Deck:** the service updates itself between games. `deck update` does it now.
+
+Turn it off with `lgb config autoupdate off` (on the Deck also `deck autoupdate off`) or set `LGB_NO_AUTOUPDATE=1`.
+
+By hand, with pipx:
 
 ```bash
 pipx upgrade linux-game-benchmark

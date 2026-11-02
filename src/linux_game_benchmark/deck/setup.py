@@ -60,6 +60,28 @@ MANGOAPP_UNIT = "gamescope-mangoapp.service"
 # Steam itself runs as this unit in Game Mode only (never in Desktop Mode); every game inherits the environment it gets.
 STEAM_DROPIN = "steam-launcher.service.d/linuxgamebench.conf"
 
+# The way back from an update that does not start, in plain sh: a new AppImage that cannot run Python cannot save itself. It runs
+# before every start of the service and must never keep the service from starting, so every way out is exit 0. The fourth start
+# of a pending update puts the old AppImage back; the service removes update-pending once it has run for two minutes.
+GUARD_SCRIPT = """\
+# Written by Linux Game Bench: brings the old AppImage back when an update does not start.
+app=$1
+data=$2
+[ -n "$app" ] && [ -f "$data/update-pending" ] || exit 0
+tries=$(cat "$data/update-tries" 2>/dev/null)
+case "$tries" in
+    ""|0*|*[!0-9]*|?????*) tries=0 ;;
+esac
+tries=$((tries + 1))
+if [ "$tries" -ge 4 ] && [ -f "$app.bak" ]; then
+    mv -f "$app.bak" "$app" && mv -f "$data/update-pending" "$data/update-rolled-back"
+    rm -f "$data/update-tries"
+    exit 0
+fi
+echo "$tries" > "$data/update-tries"
+exit 0
+"""
+
 
 def home() -> Path:
     return Path(os.path.expanduser("~"))
@@ -211,6 +233,10 @@ def write_link_launcher(command: Optional[str] = None) -> Path:
     return path
 
 
+def guard_path() -> Path:
+    return deck_config.data_dir() / "update-guard.sh"
+
+
 def service_command() -> str:
     """How systemd starts the service: the AppImage when we run from one, else the lgb script."""
     appimage = os.environ.get("APPIMAGE")
@@ -223,11 +249,16 @@ def service_command() -> str:
 def unit_text(command: Optional[str] = None) -> str:
     # The one-line installer sets this when FUSE is missing; systemd would not inherit it, so the unit carries it on
     extract = "Environment=APPIMAGE_EXTRACT_AND_RUN=1\n" if os.environ.get("APPIMAGE_EXTRACT_AND_RUN") == "1" else ""
+    appimage = os.environ.get("APPIMAGE")
+    guard = f'ExecStartPre=/bin/sh "{guard_path()}" "{appimage}" "{deck_config.data_dir()}"\n' if appimage else ""
     return (
         "[Unit]\n"
         "Description=Linux Game Bench - Steam Deck recorder\n"
-        "After=default.target\n\n"
+        "After=default.target\n"
+        # The guard needs four starts in a row: systemd's start limit must not end the service before that
+        "StartLimitIntervalSec=0\n\n"
         "[Service]\n"
+        f"{guard}"
         f"ExecStart={command or service_command()}\n"
         f"{extract}"
         "Restart=on-failure\n"
@@ -251,6 +282,9 @@ def install_service(enable: bool = True, command: Optional[str] = None) -> tuple
     path = unit_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(unit_text(command))
+    if os.environ.get("APPIMAGE"):
+        guard_path().parent.mkdir(parents=True, exist_ok=True)
+        guard_path().write_text(GUARD_SCRIPT)
     if not enable:
         return True, f"unit written to {path}"
     try:
@@ -267,6 +301,10 @@ def install_service(enable: bool = True, command: Optional[str] = None) -> tuple
     return True, "service enabled and started"
 
 
+def restart_service() -> None:
+    _systemctl("restart", UNIT_NAME)
+
+
 def service_state() -> str:
     try:
         return _systemctl("is-active", UNIT_NAME).stdout.strip() or "unknown"
@@ -281,7 +319,7 @@ def remove_all() -> list[str]:
         _systemctl("disable", "--now", UNIT_NAME)
     except (OSError, subprocess.SubprocessError):
         pass
-    for path in (unit_path(), env_file_path(), mangoapp_dropin_path(), steam_dropin_path(), link_launcher_path()):
+    for path in (unit_path(), env_file_path(), mangoapp_dropin_path(), steam_dropin_path(), link_launcher_path(), guard_path()):
         if path.exists():
             path.unlink()
             done.append(str(path))

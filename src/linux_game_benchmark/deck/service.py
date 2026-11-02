@@ -97,6 +97,7 @@ class DeckService:
         describe: Callable[[int], deck_game.GameInfo] = deck_game.describe,
         wait_closed: Callable[..., bool] = segments.wait_until_closed,
         overlay_wait: float = LOG_WAIT_SECONDS,
+        updater=None,
     ):
         self.config = config
         self.deck = deck
@@ -130,6 +131,8 @@ class DeckService:
         self._last_housekeeping = 0.0
         self._last_retry = 0.0
         self.last_message = ""
+        self.updater = updater                   # deck/updater.py: asked at every tick, never holds it up
+        self.restart_wanted = False              # a new AppImage is in place: end, systemd starts it
 
     # ----- input ---------------------------------------------------------------
 
@@ -139,6 +142,16 @@ class DeckService:
 
     def tick(self, now: float) -> None:
         self._guarded(self._tick, now)
+        if self.updater is not None:
+            try:
+                self.restart_wanted = bool(self.updater.tick(now))
+            except Exception:                    # no error sound in the middle of a game for this
+                traceback.print_exc()
+
+    def busy(self) -> bool:
+        """A recording, a log still open, an upload that can be cancelled or a running game: the machine is not free."""
+        return (self.session.phase.value != "idle" or self._active is not None or self._pending_item is not None
+                or bool(self._games_now()))
 
     def _guarded(self, fn, now: float) -> None:
         try:
@@ -624,5 +637,7 @@ def run_forever(service: DeckService, reader, stop: Optional[Callable[[], bool]]
         for code, value in reader.read(0.25):
             service.on_key(code, value, clock())
         service.tick(clock())
+        if getattr(service, "restart_wanted", False):
+            return
         if not reader.active:
             time.sleep(0.5)

@@ -1,11 +1,12 @@
 """Main window with sidebar navigation and stacked content area."""
 
 import json
+import os
 from pathlib import Path
 
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
-    QStackedWidget, QLabel, QFrame, QSizePolicy, QMessageBox,
+    QStackedWidget, QLabel, QFrame, QSizePolicy, QMessageBox, QDialog, QProgressBar,
 )
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QIcon, QShortcut, QKeySequence
@@ -17,7 +18,7 @@ from linux_game_benchmark.gui.constants import (
 )
 from linux_game_benchmark.gui.signals import AppSignals
 from linux_game_benchmark.gui.workers import (
-    AuthVerifyWorker, UpdateCheckWorker, SteamScanWorker,
+    AppImageUpdateWorker, AuthVerifyWorker, PipxUpdateWorker, UpdateCheckWorker, SteamScanWorker,
 )
 from linux_game_benchmark.gui.widgets.auth_status import AuthStatusWidget
 from linux_game_benchmark.gui.widgets.toast import ToastManager
@@ -33,6 +34,28 @@ NAV_ITEMS = [
     ("\U0001F579", "Steam Deck"),     # index 4 - joystick glyph
     ("\u2699",     "Settings"),       # index 5
 ]
+
+
+class _UpdateProgress(QDialog):
+    """The pipx update is running: Cancel, Esc and the window's X all ask it to stop, only its end closes this."""
+
+    def __init__(self, target: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Updating")
+        self._label = QLabel(f"Updating to v{target} ...")
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        self._button = QPushButton("Cancel")
+        self._button.clicked.connect(self.reject)
+        layout = QVBoxLayout(self)
+        for widget in (self._label, bar, self._button):
+            layout.addWidget(widget)
+
+    def reject(self):
+        from linux_game_benchmark import self_update
+        self_update.STOP.set()
+        self._label.setText("Stopping the update ...")
+        self._button.setEnabled(False)
 
 
 class MainWindow(QMainWindow):
@@ -193,13 +216,65 @@ class MainWindow(QMainWindow):
 
     def _check_version(self):
         """Check for updates on startup."""
+        self._updated_to = os.environ.pop("LGB_UPDATED_TO", "")  # started again by the update: never a second try
         self._version_worker = UpdateCheckWorker(parent=self)
         self._version_worker.finished.connect(self._on_version_check)
         self._version_worker.start()
 
     def _on_version_check(self, new_version):
+        from linux_game_benchmark import autoupdate
+        from linux_game_benchmark.config.settings import settings
+
+        if self._updated_to and self._updated_to == settings.CLIENT_VERSION:
+            self._toast_mgr.success(f"Updated to v{self._updated_to}")
         if not new_version:
             return
+        if autoupdate.CANCEL.is_set():  # a benchmark started in the meantime: no window, no download
+            self._toast_mgr.info(f"Version v{new_version} is available")
+            return
+        way = autoupdate.install_kind() if autoupdate.enabled() else "none"
+        if way == "appimage":
+            self._update_worker = AppImageUpdateWorker(new_version, parent=self)
+            self._update_worker.finished.connect(self._on_appimage_update)
+            self._update_worker.start()
+        elif way == "pipx" and not self._updated_to:
+            self._update_pipx(new_version)
+        else:
+            self._show_update_dialog(new_version)
+
+    def _on_appimage_update(self, result):
+        if result.status == "swapped":
+            self._toast_mgr.success(result.text)
+        elif result.status == "readonly":
+            self._toast_mgr.warning(result.text, 10000)
+        elif result.status == "refused":
+            self._toast_mgr.warning(f"Update failed, trying again later: {result.text}", 6000)
+
+    def _update_pipx(self, target: str):
+        """Modal, so that no benchmark falls into the update. Cancel ends the step, the dialog stays until it has ended."""
+        self._update_target = target
+        self._update_dialog = _UpdateProgress(target, self)
+        self._update_worker = PipxUpdateWorker(target, parent=self)
+        self._update_worker.finished.connect(self._on_pipx_update)
+        self._update_worker.start()
+        self._update_dialog.open()
+
+    def _on_pipx_update(self, outcome: str):
+        import typer
+
+        from linux_game_benchmark import autoupdate, self_update
+        target = self._update_target
+        self._update_dialog.accept()
+        if outcome != self_update.UPDATED:
+            self._show_update_dialog(target)
+            return
+        self._save_state()
+        try:
+            autoupdate.restart_same_command(target)
+        except typer.Exit:
+            self._toast_mgr.warning(f"Updated to v{target}. Please start the app again.", 10000)
+
+    def _show_update_dialog(self, new_version):
         try:
             from linux_game_benchmark.config.settings import settings
             current = settings.CLIENT_VERSION
@@ -347,10 +422,16 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._save_state()
+        from linux_game_benchmark import autoupdate
+        autoupdate.CANCEL.set()
         # Wait for any running worker threads to finish
-        for attr in ('_auth_worker', '_version_worker'):
+        for attr in ('_auth_worker', '_version_worker', '_update_worker'):
             worker = getattr(self, attr, None)
             if worker and worker.isRunning():
                 worker.quit()
                 worker.wait(2000)
+        worker = getattr(self, '_update_worker', None)
+        if worker and worker.isRunning():  # waiting for the network or a self-check: Qt aborts on a running thread at exit
+            worker.terminate()
+            worker.wait(1000)
         super().closeEvent(event)

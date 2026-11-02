@@ -10,6 +10,7 @@ Commands:
     lgb report     - Generate report from benchmark results
 """
 
+import os
 import re
 import typer
 from rich.console import Console
@@ -164,7 +165,7 @@ app = typer.Typer(
     rich_markup_mode="rich",
 )
 
-# Steam Deck commands: lgb deck setup | status | pair | chord | run | upload | remove
+# Steam Deck commands: lgb deck setup | status | pair | chord | run | upload | update | autoupdate | remove
 from linux_game_benchmark.deck.cli import deck_app  # noqa: E402
 app.add_typer(deck_app, name="deck")
 console = Console()
@@ -213,36 +214,53 @@ def version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-def require_latest_version() -> None:
-    """
-    Require latest client version for upload commands.
+def _update_way() -> str:
+    """How this installation updates by itself: "appimage", "pipx" or "none" (also when it is switched off)."""
+    from linux_game_benchmark import autoupdate
 
-    Checks server version and forces update if outdated.
-    Exits if user declines update. After a yes it exits only when the installed
-    files changed, this process is then out of date. Otherwise the user has the
-    instructions and the command continues.
+    return autoupdate.install_kind() if autoupdate.enabled() else "none"
+
+
+def _announce_download(version: str) -> bool:
+    """AppImage: say what happens; False when this file cannot be replaced and the person got the link instead."""
+    from linux_game_benchmark import autoupdate
+
+    hint = autoupdate.readonly_hint(version)
+    if hint:
+        console.print(hint, markup=False, soft_wrap=True)
+        return False
+    console.print(f"Downloading v{version} in the background, active on the next start")
+    return True
+
+
+def require_latest_version(ctx: Optional[typer.Context] = None) -> None:
     """
+    Before a benchmark: bring the client up to date without asking, and never hold the benchmark up.
+
+    pipx updates now, within a time limit, and goes on in the new version with the same arguments. An AppImage updates when
+    the command is over (without ctx: not at all). Everything else, and whatever fails, shows the way by hand; the run goes on.
+    """
+    from linux_game_benchmark import autoupdate
     from linux_game_benchmark.api.client import check_for_updates
+    from linux_game_benchmark.config.settings import settings
+    from linux_game_benchmark.self_update import UPDATED
 
     try:
+        restarted = os.environ.pop("LGB_UPDATED_TO", "")  # started again by the update: never a second try
+        if restarted and restarted == settings.CLIENT_VERSION:
+            console.print(f"[green]Updated to v{restarted}[/green]")
         new_version = check_for_updates()
         if new_version:
-            console.print(
-                f"\n[bold red]Update required![/bold red] "
-                f"v{new_version} available [dim](current: v{__version__})[/dim]"
-            )
-            console.print("[dim]Uploads should use the latest version for data quality.[/dim]\n")
-
-            if typer.confirm("Update now?", default=True):
-                from linux_game_benchmark.config.settings import settings
-                from linux_game_benchmark.self_update import UPDATED, perform_update
-
-                if perform_update(new_version, console, settings.API_BASE_URL) == UPDATED:
-                    console.print("[yellow]Please run the command again.[/yellow]")
-                    raise typer.Exit(0)
+            console.print(f"[yellow]Update available: v{new_version}[/yellow] [dim](current: v{__version__})[/dim]")
+            way = _update_way()
+            if way == "pipx" and not restarted:
+                if autoupdate.update_pipx(new_version, console, settings.API_BASE_URL) == UPDATED:
+                    autoupdate.restart_same_command(new_version)
+            elif way == "appimage":
+                if _announce_download(new_version) and ctx is not None:
+                    ctx.call_on_close(autoupdate.spawn_background)
             else:
-                console.print("[red]Upload requires latest version. Exiting.[/red]")
-                raise typer.Exit(1)
+                autoupdate.show_manual(new_version, console, settings.API_BASE_URL)
     except typer.Exit:
         raise
     except Exception:
@@ -275,24 +293,30 @@ def main(
         console.print()
         show_game_settings_help()
         raise typer.Exit()
-    # Check for updates
+    # benchmark has its own check (require_latest_version), deck its service, the other two are the update itself
+    if ctx.invoked_subcommand in ("benchmark", "deck", "self-check", "autoupdate-run"):
+        return
+    # Check for updates: nothing is asked and nothing is downloaded in this process
     try:
+        from linux_game_benchmark import autoupdate
         from linux_game_benchmark.api.client import check_for_updates
+        from linux_game_benchmark.config.settings import settings
+
         new_version = check_for_updates()
         if new_version:
             console.print(
                 f"[yellow]Update available: v{new_version}[/yellow] "
                 f"[dim](current: v{__version__})[/dim]"
             )
-            if typer.confirm("Do you want to update now?", default=True):
-                from linux_game_benchmark.config.settings import settings
-                from linux_game_benchmark.self_update import UPDATED, perform_update
-
-                if perform_update(new_version, console, settings.API_BASE_URL) == UPDATED:
-                    raise typer.Exit()
+            way = _update_way()
+            if way == "appimage":
+                if _announce_download(new_version):
+                    autoupdate.spawn_background()
+            elif way == "pipx":
+                console.print(f"v{new_version} installs with the next lgb benchmark")
+            else:
+                autoupdate.show_manual(new_version, console, settings.API_BASE_URL)
             console.print()
-    except typer.Exit:
-        raise
     except Exception:
         pass  # Silently ignore update check failures
 
@@ -411,8 +435,30 @@ def status() -> None:
         console.print(f"[dim]Register at: https://linuxgamebench.com/register[/dim]")
 
 
+@app.command(name="self-check", hidden=True)
+def self_check() -> None:
+    """The update starts a new AppImage with this before it swaps it in."""
+    print(f"LGB-SELF-CHECK {__version__}")
+
+
+@app.command(name="autoupdate-run", hidden=True)
+def autoupdate_run() -> None:
+    """The AppImage updating itself, started in the background."""
+    import threading
+    from linux_game_benchmark import autoupdate
+    from linux_game_benchmark.api.client import check_for_updates
+
+    if autoupdate.enabled():
+        autoupdate.note_check()
+        new_version = check_for_updates()
+        if new_version and autoupdate.install_kind() == "appimage":
+            autoupdate.update_appimage(new_version, threading.Event())
+
+
 @app.command()
 def config(
+    what: Optional[str] = typer.Argument(None, help="Setting to change: autoupdate"),
+    value: Optional[str] = typer.Argument(None, help="For autoupdate: on or off"),
     stage: Optional[str] = typer.Option(
         None,
         "--stage",
@@ -423,11 +469,18 @@ def config(
     """
     Configure client settings.
 
-    Set the server stage to use for all commands.
+    Set the server stage to use for all commands, or turn the automatic update on or off.
     """
+    from linux_game_benchmark import autoupdate
     from linux_game_benchmark.config.settings import settings
 
-    if stage:
+    if what is not None:
+        if what != "autoupdate" or value not in ("on", "off"):
+            console.print("[red]Usage: lgb config autoupdate on|off[/red]")
+            raise typer.Exit(1)
+        autoupdate.set_enabled(value == "on")
+        console.print(f"[bold]Auto-update:[/bold] {value}")
+    elif stage:
         if stage not in settings.STAGES:
             console.print(f"[red]Invalid stage: {stage}[/red]")
             console.print(f"[dim]Valid stages: {', '.join(settings.STAGES.keys())}[/dim]")
@@ -447,7 +500,9 @@ def config(
         stage_color = {"dev": "yellow", "rc": "cyan", "preprod": "blue", "prod": "green"}.get(stage, "white")
         console.print(f"[bold]Stage:[/bold] [{stage_color}]{stage}[/{stage_color}]")
         console.print(f"[bold]Server:[/bold] {settings.API_BASE_URL}")
-        console.print(f"\n[dim]Change with: lgb config --stage dev[/dim]")
+        note = " [dim](not on this stage or with LGB_NO_AUTOUPDATE)[/dim]" if autoupdate.switch_on() and not autoupdate.enabled() else ""
+        console.print(f"[bold]Auto-update:[/bold] {'on' if autoupdate.switch_on() else 'off'}{note}")
+        console.print(f"\n[dim]Change with: lgb config --stage dev, lgb config autoupdate off[/dim]")
 
 
 @app.command()
@@ -1110,6 +1165,7 @@ def _overlay_visible(flag: Optional[bool]) -> bool:
 
 @app.command()
 def benchmark(
+    ctx: typer.Context,
     game: str = typer.Argument(
         ...,
         help="Game App ID or name to benchmark",
@@ -1285,8 +1341,8 @@ def benchmark(
     if gpu_oc_info:
         game_settings['gpu_overclock_info'] = gpu_oc_info
 
-    # Require latest version for upload functionality
-    require_latest_version()
+    # Bring the client up to date, the run goes on either way
+    require_latest_version(ctx)
 
     show_hud = _overlay_visible(show_hud)
 

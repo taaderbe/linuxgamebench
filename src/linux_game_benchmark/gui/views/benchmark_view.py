@@ -324,6 +324,8 @@ class BenchmarkView(QWidget):
         if not self._game:
             return
 
+        from linux_game_benchmark import autoupdate
+        autoupdate.CANCEL.set()  # no update next to a benchmark: a running download is dropped
         self._error_label.setVisible(False)
         self._set_state(BenchmarkState.SETUP)
         self._rec_game_label.setText(self._game.get("name", ""))

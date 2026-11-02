@@ -10,6 +10,7 @@ one, and otherwise pipx is the supported way. Must stay importable without Qt.
 """
 
 import importlib.util
+import json
 import os
 import shlex
 import shutil
@@ -52,6 +53,16 @@ def has_pip() -> bool:
 
 def in_pipx_env() -> bool:
     return Path(sys.prefix, "pipx_metadata.json").is_file()
+
+
+def pipx_from_github() -> bool:
+    """A pipx environment installed from our GitHub repo and not editable: `pipx upgrade` gets the release from there."""
+    try:
+        main = json.loads(Path(sys.prefix, "pipx_metadata.json").read_text())["main_package"]
+        source, pip_args = main["package_or_url"], main.get("pip_args") or []
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return REPO_URL.removesuffix(".git") in str(source) and not {"-e", "--editable"} & set(pip_args)
 
 
 def in_venv() -> bool:

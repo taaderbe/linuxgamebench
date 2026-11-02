@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
+import threading
 import time
 import webbrowser
 from typing import Optional
@@ -19,6 +21,18 @@ from linux_game_benchmark.deck.chord import (
     ChordLearner, GamepadReader, chord_label, game_or_desktop, user_manager_cgroup, format_chord, parse_chord,
 )
 from linux_game_benchmark.deck.detect import detect_steam_deck
+
+def _machine_busy() -> bool:
+    """Another process asks: what the service last wrote (if it is alive) and the running games."""
+    from linux_game_benchmark.deck.game import running_steam_games
+
+    try:
+        info = json.loads((deck_config.data_dir() / "status.json").read_text())
+        recording = time.time() - info.get("time", 0) < 30 and info.get("phase") != "idle"
+    except (OSError, ValueError, TypeError, AttributeError):
+        recording = False
+    return recording or bool(running_steam_games())
+
 
 def record_with_text(cfg: "deck_config.DeckConfig") -> str:
     """The last lines of the setup: how to record, in the words printed on the Deck's buttons."""
@@ -190,6 +204,7 @@ def run() -> None:
     """Run the recorder in the foreground (the background service does exactly this)."""
     from linux_game_benchmark.deck.queue import Queue
     from linux_game_benchmark.deck.service import DeckService, run_forever
+    from linux_game_benchmark.deck.updater import DeckUpdater
 
     cfg = deck_config.DeckConfig.load()
     deck = detect_steam_deck()
@@ -216,6 +231,7 @@ def run() -> None:
         say=lambda text: print(f"[{time.strftime('%H:%M:%S')}] {text}", flush=True),
         status_file=deck_config.data_dir() / "status.json",
     )
+    service.updater = DeckUpdater(busy=service.busy, say=service.say)
     print(f"Linux Game Bench Deck recorder - chord {cfg.chord}, auto-upload {'on' if cfg.auto_upload else 'off'}", flush=True)
     service.recover()                                   # a log a crashed predecessor left running would show its red dot for ever
     try:
@@ -223,12 +239,16 @@ def run() -> None:
     finally:
         service.close()                                 # never leave Steam's overlay program logging
         reader.close()
+    if service.restart_wanted:
+        raise SystemExit(75)                            # an exit systemd restarts (Restart=on-failure): the new AppImage runs
 
 
 @deck_app.command()
 def status() -> None:
     """What is set up, is the service running, what happened to the latest recordings."""
+    from linux_game_benchmark import autoupdate
     from linux_game_benchmark.api.auth import get_current_session
+    from linux_game_benchmark.config.settings import settings
     from linux_game_benchmark.deck.queue import Queue
 
     deck = detect_steam_deck()
@@ -236,6 +256,9 @@ def status() -> None:
     console.print(f"Device:      {deck.name if deck.is_deck else 'not a supported handheld'}"
                   f"{' (Game Mode)' if deck.game_mode else ''}")
     console.print(f"Service:     {deck_setup.service_state()}")
+    last_check = autoupdate.load_state().get("last_check")
+    console.print(f"Version:     {settings.CLIENT_VERSION}   auto-update: {'on' if autoupdate.enabled() else 'off'}   "
+                  f"last check: {time.strftime('%Y-%m-%d %H:%M', time.localtime(last_check)) if last_check else 'never'}")
     console.print(f"Chord:       {chord_label(cfg.chord)}   recording: {cfg.record_seconds:.0f} s   "
                   f"auto-upload: {'on' if cfg.auto_upload else 'off'}")
     session = get_current_session()
@@ -268,6 +291,51 @@ def status() -> None:
         console.print(f"Recorder:    {info.get('phase')} (updated {age:.0f}s ago) - {info.get('message') or ''}")
     except (OSError, ValueError):
         console.print("Recorder:    no status yet (service not started?)")
+
+
+@deck_app.command()
+def update() -> None:
+    """Look for a new version now and install it (never while a game runs or a recording is going on)."""
+    from linux_game_benchmark import autoupdate
+    from linux_game_benchmark.api.client import check_for_updates
+    from linux_game_benchmark.config.settings import settings
+    from linux_game_benchmark.deck import updater
+
+    if autoupdate.install_kind() != "appimage" or not autoupdate.on_prod():
+        console.print("This only updates the release AppImage. Run this installation's own update:")
+        autoupdate.show_manual(settings.CLIENT_VERSION, console, settings.API_BASE_URL)
+        raise typer.Exit(1)
+    if _machine_busy():
+        console.print("[yellow]A game or a recording is running. Try again when it is over.[/yellow]")
+        raise typer.Exit(1)
+    autoupdate.note_check()
+    target = check_for_updates()
+    if not target:
+        console.print(f"v{settings.CLIENT_VERSION} is up to date (or the server cannot be reached).", markup=False)
+        return
+    console.print(f"Updating to v{target} ...", markup=False)
+    result = autoupdate.update_appimage(target, threading.Event(), keep_backup=True, pending=updater.pending_path())
+    if result.status != "swapped":
+        reason = {"busy": "another update is running", "waiting": "the last try failed, the next one has to wait"}
+        console.print(result.text or reason.get(result.status, result.status), markup=False, soft_wrap=True)
+        raise typer.Exit(1)
+    console.print(f"[green]✓[/green] updated to v{target}, restarting the service")
+    try:
+        deck_setup.restart_service()
+    except (OSError, subprocess.SubprocessError) as exc:
+        console.print(f"Restart it yourself: systemctl --user restart {deck_setup.UNIT_NAME} ({exc})", markup=False, soft_wrap=True)
+
+
+@deck_app.command(name="autoupdate")
+def autoupdate_switch(state: str = typer.Argument(..., help="on or off")) -> None:
+    """Turn the automatic update on or off (the same switch as: lgb config autoupdate)."""
+    from linux_game_benchmark import autoupdate
+
+    if state not in ("on", "off"):
+        console.print("[red]Please say on or off.[/red]")
+        raise typer.Exit(1)
+    autoupdate.set_enabled(state == "on")
+    console.print(f"Auto-update: {state}")
 
 
 @deck_app.command()
