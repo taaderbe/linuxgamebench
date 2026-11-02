@@ -666,6 +666,17 @@ def test_a_new_version_that_runs_is_kept(au, su, pipx_world):
     assert au.may_try(TARGET, time.time()) is True
 
 
+def test_a_cancel_of_the_person_is_no_failure(au, su, pipx_world):
+    """She pressed Cancel in the progress window: the next start may try again at once, no hour to wait."""
+    calls, out, run = pipx_world
+    su.STOP.set()
+    try:
+        assert run("NOT_UPDATED") == su.NOT_UPDATED
+    finally:
+        su.STOP.clear()
+    assert au.may_try(TARGET, time.time()) is True and "failures" not in au.load_state()
+
+
 def test_nothing_is_checked_when_nothing_was_installed(au, su, pipx_world):
     calls, out, run = pipx_world
     assert run("NOT_UPDATED") == su.NOT_UPDATED and run.checks == [] and run.rollbacks == []

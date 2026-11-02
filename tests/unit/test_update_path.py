@@ -415,9 +415,11 @@ def test_sigint_reaches_the_whole_group_so_pip_can_roll_back(monkeypatch, tmp_pa
     handler = ("'import os,signal,sys,time\ndef stop(*a):\n    open(sys.argv[2], \"a\").write(\"child\\n\")\n    sys.exit(0)\n"
                "signal.signal(signal.SIGINT, stop)\nopen(sys.argv[1], \"w\").write(str(os.getpid()))\ntime.sleep(3141)' \"{child}\" \"{mark}\"\n")
     script = write_step(tmp_path, 'trap \'echo leader >> "{mark}"; exit 130\' INT\n"{py}" -c ' + handler)
+    began = time.monotonic()
     assert su._run_step([str(script)], time.monotonic() + 1.0) is False
     assert sorted((tmp_path / "mark").read_text().split()) == ["child", "leader"]     # the child itself got the signal, not only the shell
     assert all(gone(pid) for pid in pids(tmp_path))
+    assert time.monotonic() - began < su.GRACE_SECONDS                      # a group that has ended is not waited for until the grace time is over
 
 
 @pytest.mark.parametrize("leader", ["ends", "ignores"], ids=["leader-ends-on-sigint", "leader-ignores-sigint"])
@@ -466,14 +468,33 @@ def test_rollback_installs_the_commit_from_before_the_update_in_a_group_of_its_o
     assert all(kwargs.get("start_new_session") for kwargs in runner.kwargs)
 
 
+def test_the_cancel_button_does_not_stop_a_rollback(monkeypatch, tmp_path, su):
+    """Half a way back is the worst place to be: Cancel ends the update, never the repair of a version that does not start."""
+    set_world(monkeypatch, tmp_path, "pipx", gui=False)
+    calls = []
+    patch_steps(monkeypatch, fake_run([(0, "", SAME)], calls))
+    su.STOP.set()
+    try:
+        assert bool(su.rollback(COMMIT, False)) is True
+    finally:
+        su.STOP.clear()
+    assert len(calls) == 1
+
+
 def test_a_rollback_that_hangs_is_ended_after_the_time_limit(monkeypatch, tmp_path, su, gone):
     monkeypatch.setattr(su, "UPDATE_TIMEOUT", 0.5)
     monkeypatch.setattr(su, "GRACE_SECONDS", 1.0)
-    script = write_step(tmp_path, 'sleep 3141\n')
+    script = write_step(tmp_path, 'sleep 3141 &\necho $! > "{child}"\nwait\n')
     monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
-    began = time.monotonic()
-    assert not su.rollback(COMMIT, False) and time.monotonic() - began < 15
-    assert gone(int((tmp_path / "leader.pid").read_text()))
+    previous = signal.signal(signal.SIGALRM, lambda *args: (_ for _ in ()).throw(TimeoutError("the rollback did not come back")))
+    signal.alarm(20)  # a rollback nobody ends would hold the test for ever
+    try:
+        began = time.monotonic()
+        assert not su.rollback(COMMIT, False) and time.monotonic() - began < 15
+        assert all(gone(pid) for pid in pids(tmp_path))
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 @pytest.fixture

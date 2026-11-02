@@ -455,6 +455,16 @@ def test_a_service_that_runs_an_older_version_than_the_pending_one_restarts_when
     assert any(rig.tick(s) for s in (0, 1, 2)) is ends
 
 
+def test_a_service_older_than_the_pending_update_does_not_declare_it_healthy(rig):
+    """It has run for minutes, but it is not the version that is pending: the way back (the note) must stay for the new one."""
+    rig.newer, rig.busy = None, True
+    (rig.data / "update-pending").write_text("0.1.99\n")
+    settings.ensure_config_dir()
+    (settings.CONFIG_DIR / "autoupdate.json").write_text(json.dumps({"version": "0.1.99", "failures": 1, "failed_at": time.time() - 7200}))
+    assert not any(rig.tick(s) for s in (0, 60, 121, 400, 4000))
+    assert (rig.data / "update-pending").read_text().strip() == "0.1.99" and rig.au.load_state().get("failures") == 1
+
+
 @pytest.mark.parametrize("pending", [True, False], ids=["a-pending-update-ran-well", "no-update-pending"])
 def test_the_failures_are_forgotten_only_when_a_pending_update_has_run_well(rig, pending):
     rig.newer = None

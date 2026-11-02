@@ -65,6 +65,14 @@ def test_the_window_picks_its_way_to_update(gui, monkeypatch, kind, off, started
     assert gui.progress.return_value.open.called is progress and (("info", f"Version v{TARGET} is available") in gui.shown()) is (off == "benchmark")
 
 
+def test_the_window_does_not_update_next_to_a_benchmark_of_another_process(gui, monkeypatch, benchmark_lock):
+    """`lgb benchmark` runs in a terminal while the window asks for the version: nothing is loaded, swapped or shown that could be clicked."""
+    monkeypatch.setattr(gui.au, "install_kind", lambda: "appimage")
+    benchmark_lock()
+    gui.w._on_version_check(TARGET)
+    assert gui.started() == {} and gui.dialogs == [] and not gui.progress.return_value.open.called
+
+
 @pytest.mark.parametrize("status, toast", [("swapped", "success"), ("readonly", "warning"), ("refused", "warning"),
                                            ("cancelled", None), ("busy", None), ("waiting", None)])
 def test_the_result_of_the_appimage_update_is_a_toast(gui, monkeypatch, status, toast):
