@@ -97,11 +97,11 @@ def test_the_interrupt_replaces_the_sleep(monkeypatch):
 # ----- the commands ----------------------------------------------------------------------------------------------------------
 
 @pytest.fixture
-def deck_env(monkeypatch, tmp_path):
+def deck_env(monkeypatch, tmp_path, running_from):
     monkeypatch.setattr(deck_setup, "home", lambda: tmp_path / "home")
     monkeypatch.setenv("LGB_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(deck_config, "config_path", lambda: tmp_path / "deck.json")          # not the real ~/.config/lgb/deck.json
-    monkeypatch.setenv("APPIMAGE", "/home/deck/Applications/LinuxGameBench.AppImage")
+    running_from("/home/deck/Applications/LinuxGameBench.AppImage")
     monkeypatch.delenv("LGB_ANON", raising=False)
     monkeypatch.setattr(deck_setup, "install_service", lambda **k: (True, "service enabled and started"))
     monkeypatch.setattr(deck_cli, "detect_steam_deck", lambda: DeckInfo(is_deck=True, model="LCD", steamos_version="3.8", game_mode=False))

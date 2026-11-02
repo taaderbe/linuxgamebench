@@ -20,6 +20,7 @@ from typing import Optional
 
 from linux_game_benchmark.config.settings import settings
 from linux_game_benchmark.deck import config as deck_config
+from linux_game_benchmark.gui import update_info
 
 MARKER_START = "### LGB-MANAGED-START"
 MARKER_END = "### LGB-MANAGED-END"
@@ -210,7 +211,7 @@ def link_launcher_path() -> Path:
 
 def app_command() -> str:
     """The program as a person types it: the AppImage when we run from one, else `lgb`."""
-    return os.environ.get("APPIMAGE") or shutil.which("lgb") or sys.argv[0]
+    return update_info.own_appimage() or shutil.which("lgb") or sys.argv[0]
 
 
 def _desktop_quote(text: str) -> str:
@@ -241,7 +242,7 @@ def guard_path() -> Path:
 
 def service_command() -> str:
     """How systemd starts the service: the AppImage when we run from one, else the lgb script."""
-    appimage = os.environ.get("APPIMAGE")
+    appimage = update_info.own_appimage()
     if appimage:
         return f'"{appimage}" deck run'
     exe = shutil.which("lgb") or sys.argv[0]
@@ -251,7 +252,7 @@ def service_command() -> str:
 def unit_text(command: Optional[str] = None) -> str:
     # The one-line installer sets this when FUSE is missing; systemd would not inherit it, so the unit carries it on
     extract = "Environment=APPIMAGE_EXTRACT_AND_RUN=1\n" if os.environ.get("APPIMAGE_EXTRACT_AND_RUN") == "1" else ""
-    appimage = os.environ.get("APPIMAGE")
+    appimage = update_info.own_appimage()
     guard = f'ExecStartPre=-/bin/sh "{guard_path()}" "{appimage}" "{deck_config.data_dir()}"\n' if appimage else ""
     return (
         "[Unit]\n"
@@ -284,7 +285,7 @@ def install_service(enable: bool = True, command: Optional[str] = None) -> tuple
     path = unit_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(unit_text(command))
-    if os.environ.get("APPIMAGE"):
+    if update_info.own_appimage():
         guard_path().parent.mkdir(parents=True, exist_ok=True)
         guard_path().write_text(GUARD_SCRIPT)
     if not enable:
@@ -321,9 +322,9 @@ def remove_all() -> list[str]:
         _systemctl("disable", "--now", UNIT_NAME)
     except (OSError, subprocess.SubprocessError):
         pass
-    appimage = os.environ.get("APPIMAGE")
+    appimage = update_info.own_appimage()
     for path in (unit_path(), env_file_path(), mangoapp_dropin_path(), steam_dropin_path(), link_launcher_path(),
-                 *deck_config.data_dir().glob("update-*"), *([Path(os.path.realpath(appimage) + ".bak")] if appimage else [])):
+                 *deck_config.data_dir().glob("update-*"), *([Path(appimage + ".bak")] if appimage else [])):
         if path.exists():
             path.unlink()
             done.append(str(path))

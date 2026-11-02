@@ -116,7 +116,8 @@ def update_way() -> str:
     """What the commands and the GUI do with a new version: "service", "appimage", "pipx" or "none"."""
     if not enabled():
         return "none"
-    return "service" if service_updates() else install_kind()
+    kind = install_kind()
+    return "service" if kind == "appimage" and service_updates() else kind
 
 
 # --- when was the last check, and how long does a failure wait ---
@@ -204,16 +205,6 @@ def hold_benchmark() -> Optional[IO]:
             time.sleep(0.01)
     handle.close()
     return None
-
-
-@contextlib.contextmanager
-def benchmark_guard() -> Iterator[None]:
-    handle = hold_benchmark()
-    try:
-        yield
-    finally:
-        if handle is not None:
-            handle.close()
 
 
 def benchmark_running() -> bool:
@@ -366,6 +357,7 @@ def swap_appimage(candidate: Path, app: Path, keep_backup: bool, pending: Option
     if pending is not None:
         pending.parent.mkdir(parents=True, exist_ok=True)
         pending.write_text(f"{target}\n")
+        pending.with_name("update-tries").unlink(missing_ok=True)      # the count of an earlier update is not this one's
     os.replace(candidate, app)
 
 
@@ -450,7 +442,9 @@ def _install_pipx(target: str, console, api_base_url: str) -> str:
         if not self_update.STOP.is_set():              # the person pressed Cancel: nothing failed
             note_failure(target)
         return outcome
-    if self_check(Path(sys.executable).with_name("lgb"), "0"):
+    # The second try is for a Python that needs the LD_LIBRARY_PATH self_check takes away. A candidate AppImage never gets it
+    lgb = Path(sys.executable).with_name("lgb")
+    if self_check(lgb, "0") or _starts(lgb, "0", dict(os.environ)):
         note_success()
         return outcome
     note_failure(target)

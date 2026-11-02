@@ -135,7 +135,7 @@ class UpdateCheckWorker(QThread):
 
 
 class AppImageUpdateWorker(QThread):
-    """Download, check and swap the AppImage; a benchmark that starts cancels it (autoupdate.CANCEL)."""
+    """Download, check and swap the AppImage; a benchmark that starts, here or in another process, cancels it."""
     finished = Signal(object)  # autoupdate.Result
 
     def __init__(self, target: str, parent=None):
@@ -144,7 +144,9 @@ class AppImageUpdateWorker(QThread):
 
     def run(self):
         from linux_game_benchmark import autoupdate
-        self.finished.emit(autoupdate.update_appimage(self._target, autoupdate.CANCEL))
+        with autoupdate.cancel_when(lambda: autoupdate.CANCEL.is_set() or autoupdate.benchmark_running()) as cancel:
+            result = autoupdate.update_appimage(self._target, cancel)
+        self.finished.emit(result)
 
 
 class PipxUpdateWorker(QThread):

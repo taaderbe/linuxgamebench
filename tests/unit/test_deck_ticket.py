@@ -76,12 +76,12 @@ def test_when_the_server_never_answers_it_gives_up_after_a_few_tries(monkeypatch
 # ----- deck setup --------------------------------------------------------------------------------------------------------
 
 @pytest.fixture
-def deck_env(monkeypatch, tmp_path):
+def deck_env(monkeypatch, tmp_path, running_from):
     state = {"pair": 0, "redeem": [], "env_in_service": "unset", "logged_in": False}
     monkeypatch.setattr(deck_setup, "home", lambda: tmp_path / "home")
     monkeypatch.setenv("LGB_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(deck_config, "config_path", lambda: tmp_path / "deck.json")          # not the real ~/.config/lgb/deck.json
-    monkeypatch.setenv("APPIMAGE", "/home/deck/Applications/LinuxGameBench.AppImage")
+    running_from("/home/deck/Applications/LinuxGameBench.AppImage")
     monkeypatch.delenv("LGB_ANON", raising=False)
     monkeypatch.delenv("LGB_LINK_TICKET", raising=False)
 

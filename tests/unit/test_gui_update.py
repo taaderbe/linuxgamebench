@@ -158,13 +158,22 @@ def test_the_window_does_not_ask_the_server_when_updating_is_off(gui, ask, monke
     assert gui.dialogs == ([TARGET] if off in ("stage", "api-url") else [])      # a test stage asks as before and shows the hand command
 
 
-@pytest.mark.parametrize("kind", ["appimage", "pipx", "none"])
-def test_with_the_service_the_window_loads_and_swaps_nothing_and_says_who_does(gui, ask, service_guard, monkeypatch, kind):
-    monkeypatch.setattr(gui.au, "install_kind", lambda: kind)
+def test_with_the_service_the_window_loads_and_swaps_nothing_and_says_who_does(gui, ask, service_guard, monkeypatch):
+    monkeypatch.setattr(gui.au, "install_kind", lambda: "appimage")
     service_guard()
     ask()
     assert gui.started().keys() <= {"UpdateCheckWorker"} and not gui.progress.return_value.open.called and gui.dialogs == []
     assert [SERVICE in text for _, text in gui.shown()] == [True]
+
+
+@pytest.mark.parametrize("kind, worker, dialogs", [("pipx", "PipxUpdateWorker", []), ("none", None, [TARGET])])
+def test_the_service_does_not_speak_for_a_window_that_is_no_appimage(gui, ask, service_guard, monkeypatch, kind, worker, dialogs):
+    """The guard says who updates the AppImage. A pipx install beside it updates itself, anything else shows the hand command."""
+    monkeypatch.setattr(gui.au, "install_kind", lambda: kind)
+    service_guard()
+    ask()
+    assert set(gui.started()) - {"UpdateCheckWorker"} == ({worker} if worker else set()) and gui.dialogs == dialogs
+    assert all(SERVICE not in text for _, text in gui.shown())
 
 
 def test_without_the_guard_file_the_window_updates_as_before(gui, ask, monkeypatch):
@@ -222,6 +231,21 @@ def test_the_start_button_takes_the_lock_before_anything_else_runs(view, lock_st
     view._game = {"name": "Hades", "app_id": 0}
     view._start_benchmark()
     assert lock_state() == "held free"
+
+
+# --- the worker of the AppImage update stands back for every benchmark ---
+
+@pytest.mark.parametrize("how", ["benchmark-in-another-process", "benchmark-in-this-window"])
+def test_the_appimage_worker_ends_the_update_for_a_benchmark_wherever_it_runs(gui, monkeypatch, benchmark_lock, how):
+    workers = importlib.import_module("linux_game_benchmark.gui.workers")
+
+    def update(target, cancel):
+        benchmark_lock() if how == "benchmark-in-another-process" else gui.au.CANCEL.set()
+        return gui.au.Result("cancelled" if cancel.wait(5) else "swapped")
+    monkeypatch.setattr(gui.au, "update_appimage", update)
+    emitted = []
+    workers.AppImageUpdateWorker.run(SimpleNamespace(_target=TARGET, finished=SimpleNamespace(emit=emitted.append)))
+    assert [result.status for result in emitted] == ["cancelled"]
 
 
 # --- closing the window and the cancel button of the update ---

@@ -3,6 +3,7 @@ fake of the download folder (/downloads/...), real signatures from a throw-away 
 update must leave the old AppImage byte for byte as it was, with no temp file beside it."""
 
 import hashlib
+import fcntl
 import importlib
 import io
 import json
@@ -494,11 +495,27 @@ def test_self_check_of_something_that_cannot_run_is_false(au, lgb_home, tmp_path
 
 # --- no update next to a benchmark: lgb benchmark holds benchmark.lock shared, autoupdate-run asks for it ---
 
-def test_the_guard_holds_the_lock_shared_and_lets_go(au, lgb_home, lock_state):
+def test_the_lock_is_held_shared_and_lets_go(au, lgb_home, lock_state):
     assert lock_state() == "free free"
-    with au.benchmark_guard():
-        assert lock_state() == "held free"                                 # not exclusive: two benchmarks may run side by side
+    handle = au.hold_benchmark()
+    assert lock_state() == "held free"                                     # not exclusive: two benchmarks may run side by side
+    handle.close()
     assert lock_state() == "free free"                                     # and nothing is left behind
+
+
+def test_the_lock_gets_past_the_moment_of_somebody_asking(au, lgb_home, lock_state, monkeypatch):
+    """benchmark_running holds the lock exclusively for a moment: a benchmark that starts in that moment must not go without it."""
+    real, tries = fcntl.flock, []
+
+    def flock(handle, how):
+        tries.append(how)
+        if len(tries) == 1:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        return real(handle, how)
+    monkeypatch.setattr(fcntl, "flock", flock)
+    handle = au.hold_benchmark()
+    assert handle is not None and lock_state() == "held free"
+    handle.close()
 
 
 def test_benchmark_running_sees_a_benchmark_of_another_process(au, lgb_home, lock_state, benchmark_lock):
@@ -510,14 +527,10 @@ def test_benchmark_running_sees_a_benchmark_of_another_process(au, lgb_home, loc
     assert au.benchmark_running() is False                                 # a dead process holds nothing
 
 
-def test_the_guard_never_gets_in_the_way(au, lgb_home, monkeypatch, tmp_path):
+def test_the_lock_never_gets_in_the_way(au, lgb_home, monkeypatch, tmp_path):
     (tmp_path / "file").write_text("x")
     monkeypatch.setattr(Settings, "CONFIG_DIR", tmp_path / "file" / "lgb")  # a folder that cannot be made: no lock possible
-    with au.benchmark_guard():
-        ran = au.benchmark_running()
-    assert ran is False
-    with pytest.raises(KeyError), au.benchmark_guard():                    # what the benchmark itself raises passes through
-        raise KeyError("benchmark")
+    assert au.hold_benchmark() is None and au.benchmark_running() is False
 
 
 @pytest.fixture
@@ -582,7 +595,7 @@ def pipx_world(au, su, lgb_home, monkeypatch, tmp_path):
         if commit:
             (dist / "direct_url.json").write_text(json.dumps({"url": GITHUB[4:], "vcs_info": {"vcs": "git", "commit_id": commit}}))
 
-    def run(outcome="UPDATED", checked=True, rolled_back=True, commit=COMMIT):
+    def run(outcome="UPDATED", checked=True, rolled_back=True, commit=COMMIT, full_environment=False):
         def perform(target, console, api_base_url):
             calls.append((target, api_base_url))
             write(NEW_COMMIT)
@@ -590,6 +603,7 @@ def pipx_world(au, su, lgb_home, monkeypatch, tmp_path):
         write(commit)
         monkeypatch.setattr(su, "perform_update", perform)
         monkeypatch.setattr(au, "self_check", lambda candidate, target: run.checks.append((candidate, target)) or checked)
+        monkeypatch.setattr(au, "_starts", lambda candidate, target, environment: full_environment)
         monkeypatch.setattr(su, "rollback", lambda commit, gui: run.rollbacks.append((commit, gui)) or rolled_back, raising=False)
         return au.update_pipx(TARGET, Console(file=out, width=1000), API)
     run.checks, run.rollbacks = [], []
@@ -852,3 +866,81 @@ def test_self_check_unpacks_beside_the_target_and_leaves_nothing_behind(au, lgb_
     else:
         assert tmpdir == tmp_path / "outside"                              # no TMPDIR of ours without the variable
     assert list(folder.iterdir()) == [candidate]
+
+
+# --- the last round of the review (idea 021) ---
+
+def test_a_new_swap_starts_its_own_count_of_tries(au, rig, lgb_home):
+    """A service in its first two minutes after an update, a second update through `deck update`: the old count must not stop the
+    restart into the new version (DeckUpdater._behind_pending)."""
+    pending = lgb_home / "update-pending"
+    tries = pending.with_name("update-tries")
+    tries.write_text("1\n")
+    rig.publish()
+    assert rig.update(keep_backup=True, pending=pending, force=True).status == "swapped"
+    assert not tries.exists() and pending.read_text().strip() == TARGET
+
+
+def test_a_swap_without_a_pending_note_leaves_the_count_alone(au, rig, lgb_home):
+    tries = lgb_home / "update-tries"
+    tries.write_text("1\n")
+    rig.publish()
+    assert rig.update().status == "swapped" and tries.exists()
+
+
+@pytest.mark.parametrize("kind, way", [("appimage", "service"), ("pipx", "pipx"), ("none", "none")])
+def test_only_an_appimage_leaves_the_update_to_the_service(au, service_guard, monkeypatch, kind, way):
+    """The service updates the AppImage it runs from. A pipx lgb beside it has nobody else to update it."""
+    monkeypatch.setattr(au, "install_kind", lambda: kind)
+    service_guard()
+    assert au.update_way() == way
+
+
+def test_old_unpack_folders_of_a_self_check_go_too(au, rig):
+    rig.publish()
+    old, recent = rig.app.parent / ".lgb-check.old", rig.app.parent / ".lgb-check.recent"
+    for folder, age in ((old, 2 * 3600), (recent, 1200)):
+        (folder / "sub").mkdir(parents=True)
+        (folder / "sub" / "AppRun").write_bytes(b"x")
+        os.utime(folder, (time.time() - age,) * 2)
+    assert rig.update().status == "swapped"
+    assert not old.exists() and recent.exists()
+
+
+@pytest.fixture
+def new_lgb(au, su, lgb_home, monkeypatch, tmp_path):
+    """(body) -> an update has put this shell script in place as the `lgb` beside this Python; returns update_pipx's answer. The
+    real self-check runs it, the only fakes are the update and the rollback (recorded in .rolled)."""
+    folder = tmp_path / "venv" / "bin"
+    folder.mkdir(parents=True)
+    (folder / "python").write_text("")
+    monkeypatch.setattr(sys, "executable", str(folder / "python"))
+    monkeypatch.setattr(su, "installed_commit", lambda: "abc")
+    monkeypatch.setattr(su, "perform_update", lambda *args: su.UPDATED)
+    rolled = []
+    monkeypatch.setattr(su, "rollback", lambda commit, gui: rolled.append(commit) or True)
+
+    def install(body):
+        (folder / "lgb").write_text(f"#!/bin/sh\n{body}\n")
+        (folder / "lgb").chmod(0o755)
+        return au.update_pipx(TARGET, Console(file=io.StringIO()), API)
+    install.rolled = rolled
+    return install
+
+
+def test_a_python_that_needs_its_library_path_is_no_broken_release(su, new_lgb, monkeypatch):
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/python/lib")
+    assert new_lgb('[ -n "$LD_LIBRARY_PATH" ] || exit 127\necho "LGB-SELF-CHECK 0.1.51"') == su.UPDATED and new_lgb.rolled == []
+
+
+def test_a_release_that_does_not_start_either_way_goes_back(su, new_lgb, monkeypatch):
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/python/lib")
+    assert new_lgb("exit 127") == su.NOT_UPDATED and new_lgb.rolled == ["abc"]
+
+
+def test_a_candidate_appimage_gets_no_second_try_with_the_full_environment(au, lgb_home, monkeypatch, tmp_path):
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/from/the/appimage")
+    candidate = tmp_path / "candidate"
+    candidate.write_text('#!/bin/sh\n[ -n "$LD_LIBRARY_PATH" ] || exit 127\necho "LGB-SELF-CHECK 0.1.51"\n')
+    candidate.chmod(0o755)
+    assert au.self_check(candidate, TARGET) is False

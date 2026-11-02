@@ -76,16 +76,16 @@ def test_environment_file_points_at_the_config(fake_home):
     assert "MANGOHUD=1" in text and f"MANGOHUD_CONFIGFILE={fake_home}/.config/MangoHud/MangoHud.conf" in text
 
 
-def test_service_unit_uses_the_appimage_when_there_is_one(monkeypatch):
-    monkeypatch.setenv("APPIMAGE", "/home/deck/Applications/LinuxGameBench-x86_64.AppImage")
+def test_service_unit_uses_the_appimage_when_there_is_one(running_from):
+    running_from("/home/deck/Applications/LinuxGameBench-x86_64.AppImage")
     unit = deck_setup.unit_text()
     assert 'ExecStart="/home/deck/Applications/LinuxGameBench-x86_64.AppImage" deck run' in unit
     assert "Restart=on-failure" in unit and "WantedBy=default.target" in unit
     assert "KillMode=mixed" in unit, "stopping the AppImage service must not unmount it under the running Python (SIGBUS)"
 
 
-def test_service_unit_unpacks_itself_when_the_installer_found_no_fuse(monkeypatch):
-    monkeypatch.setenv("APPIMAGE", "/home/deck/Applications/LinuxGameBench-x86_64.AppImage")
+def test_service_unit_unpacks_itself_when_the_installer_found_no_fuse(monkeypatch, running_from):
+    running_from("/home/deck/Applications/LinuxGameBench-x86_64.AppImage")
     monkeypatch.setenv("APPIMAGE_EXTRACT_AND_RUN", "1")
     assert "Environment=APPIMAGE_EXTRACT_AND_RUN=1\n" in deck_setup.unit_text()
     monkeypatch.delenv("APPIMAGE_EXTRACT_AND_RUN")

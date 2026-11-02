@@ -526,3 +526,60 @@ def test_without_a_backup_the_guard_goes_on_counting(guard):
     guard.app.with_name(guard.app.name + ".bak").unlink()
     assert [guard.start() for _ in range(6)] == [0] * 6
     assert (guard.data / "update-tries").read_text().strip() == "6" and guard.app.read_bytes() == guard.new
+
+
+# --- the last round of the review (idea 021) ---
+
+def test_a_second_update_in_the_first_minutes_after_a_first_one_still_restarts(rig):
+    """The first update's count is gone with the second swap (swap_appimage): after the game the service starts the new version,
+    and the way back of that version is not settled away in the meantime."""
+    rig.newer, rig.busy = None, True
+    (rig.data / "update-pending").write_text(settings.CLIENT_VERSION + "\n")
+    (rig.data / "update-tries").write_text("1\n")
+    assert rig.tick(0) is False
+    (rig.data / "update-tries").unlink()                                      # what swap_appimage does
+    (rig.data / "update-pending").write_text("0.1.99\n")
+    assert not any(rig.tick(s) for s in (60, 119, 121, 200))
+    rig.busy = False
+    assert rig.tick(201) is True and (rig.data / "update-pending").exists()
+
+
+def test_a_restart_that_brought_nothing_is_not_repeated(rig):
+    """Started again and still behind the pending version (the file was changed by hand): the count is there, no second restart."""
+    rig.newer = None
+    (rig.data / "update-pending").write_text("0.1.99\n")
+    (rig.data / "update-tries").write_text("1\n")
+    assert not any(rig.tick(s) for s in (0, 1, 2, 121, 122))
+    assert not (rig.data / "update-pending").exists()
+
+
+def test_a_version_above_the_pending_one_is_no_reason_to_restart(rig):
+    """A release may report more than the server announced: restarting would never end."""
+    rig.newer = None
+    (rig.data / "update-pending").write_text("0.1.1\n")
+    assert not any(rig.tick(s) for s in (0, 1, 2))
+
+
+@pytest.fixture
+def foreign_shell(lgb_home, monkeypatch):
+    """Our lgb in a terminal of another AppImage: APPIMAGE is inherited, APPDIR is not ours."""
+    foreign = lgb_home / "Cursor.AppImage"
+    foreign.write_bytes(b"x")
+    monkeypatch.setenv("APPIMAGE", str(foreign))
+    monkeypatch.setenv("APPDIR", "/tmp/.mount_Cursor")
+    monkeypatch.setattr(deck_setup, "_systemctl", lambda *args: SimpleNamespace(stdout="", stderr="", returncode=0))   # never the PC's
+    return foreign
+
+
+def test_deck_remove_leaves_the_backup_of_another_appimage_alone(foreign_shell):
+    backup = foreign_shell.with_name(foreign_shell.name + ".bak")
+    backup.write_bytes(b"the person's own")
+    deck_setup.remove_all()
+    assert backup.read_bytes() == b"the person's own"
+
+
+def test_the_service_never_starts_another_appimage(foreign_shell):
+    assert deck_setup.install_service(enable=False)[0]
+    unit = deck_setup.unit_path().read_text()
+    assert str(foreign_shell) not in unit and "ExecStartPre" not in unit and not deck_setup.guard_path().exists()
+    assert str(foreign_shell) not in deck_setup.app_command()

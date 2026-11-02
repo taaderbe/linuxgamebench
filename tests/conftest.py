@@ -77,7 +77,7 @@ def lgb_home(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def appimage_env(lgb_home, monkeypatch):
+def running_from(monkeypatch):
     """(path) -> this process runs from that AppImage: APPIMAGE is the file, APPDIR a folder this code lives under. A foreign
     AppImage's child has APPIMAGE (inherited) but no APPDIR that contains us, and must not count (idea 021, clarification 1)."""
     import linux_game_benchmark
@@ -86,6 +86,12 @@ def appimage_env(lgb_home, monkeypatch):
         monkeypatch.setenv("APPIMAGE", str(path))
         monkeypatch.setenv("APPDIR", str(Path(linux_game_benchmark.__file__).resolve().parents[1]))
     return set_env
+
+
+@pytest.fixture
+def appimage_env(lgb_home, running_from):
+    """running_from in a world under tmp."""
+    return running_from
 
 
 @pytest.fixture
