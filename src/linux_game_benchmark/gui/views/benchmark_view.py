@@ -44,6 +44,7 @@ class BenchmarkView(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._state = BenchmarkState.IDLE
+        self._benchmark_lock = None
         self._game: dict = {}
         self._system_info: dict = {}
         self._log_dir = ""
@@ -306,7 +307,19 @@ class BenchmarkView(QWidget):
 
     # --- Benchmark State Machine ---
 
+    def _hold_benchmark_lock(self, state: BenchmarkState):
+        """From setup to the analysis an update of another process stands back (autoupdate.py); the end, however it comes, lets go."""
+        from linux_game_benchmark import autoupdate
+
+        if state in (BenchmarkState.IDLE, BenchmarkState.RESULTS):
+            if self._benchmark_lock is not None:
+                self._benchmark_lock.close()
+                self._benchmark_lock = None
+        elif self._benchmark_lock is None:
+            self._benchmark_lock = autoupdate.hold_benchmark()
+
     def _set_state(self, state: BenchmarkState):
+        self._hold_benchmark_lock(state)
         self._state = state
         if state == BenchmarkState.IDLE:
             self._panel_stack.setCurrentIndex(0)

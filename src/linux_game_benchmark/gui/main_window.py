@@ -216,7 +216,11 @@ class MainWindow(QMainWindow):
 
     def _check_version(self):
         """Check for updates on startup."""
+        from linux_game_benchmark import autoupdate
+
         self._updated_to = os.environ.pop("LGB_UPDATED_TO", "")  # started again by the update: never a second try
+        if not autoupdate.asks_for_version():
+            return
         self._version_worker = UpdateCheckWorker(parent=self)
         self._version_worker.finished.connect(self._on_version_check)
         self._version_worker.start()
@@ -229,11 +233,13 @@ class MainWindow(QMainWindow):
             self._toast_mgr.success(f"Updated to v{self._updated_to}")
         if not new_version:
             return
-        if autoupdate.CANCEL.is_set():  # a benchmark started in the meantime: no window, no download
+        if autoupdate.CANCEL.is_set() or autoupdate.benchmark_running():  # no window and no download next to a benchmark
             self._toast_mgr.info(f"Version v{new_version} is available")
             return
-        way = autoupdate.install_kind() if autoupdate.enabled() else "none"
-        if way == "appimage":
+        way = autoupdate.update_way()
+        if way == "service":
+            self._toast_mgr.info(autoupdate.SERVICE_UPDATES)
+        elif way == "appimage":
             self._update_worker = AppImageUpdateWorker(new_version, parent=self)
             self._update_worker.finished.connect(self._on_appimage_update)
             self._update_worker.start()

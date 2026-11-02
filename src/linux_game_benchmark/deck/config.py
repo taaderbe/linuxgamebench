@@ -13,10 +13,7 @@ from linux_game_benchmark.deck.chord import DEFAULT_CHORD, parse_chord
 
 
 def data_dir() -> Path:
-    """~/.local/share/lgb/deck (LGB_DATA_DIR overrides, used by tests)."""
-    base = os.environ.get("LGB_DATA_DIR") or os.path.join(
-        os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "lgb")
-    return Path(base) / "deck"
+    return settings.deck_data_dir()
 
 
 def log_dir() -> Path:

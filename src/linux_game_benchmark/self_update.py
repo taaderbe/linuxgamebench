@@ -16,6 +16,8 @@ The steps run without anyone watching (autoupdate.py), so each has its own proce
 limit: when it is over, SIGINT goes to the whole group (pip rolls back on it), SIGKILL after GRACE_SECONDS.
 """
 
+import importlib.metadata
+import json
 import os
 import signal
 import subprocess
@@ -70,33 +72,56 @@ def show_manual(console, api_base_url: str, gui: Optional[bool] = None) -> None:
 
 
 def _end_group(process: subprocess.Popen) -> None:
+    """The group, not the leader, decides: a child that ignores SIGINT stays after the leader is gone."""
     try:
         os.killpg(process.pid, signal.SIGINT)
-        try:
-            process.wait(GRACE_SECONDS)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+        end = time.monotonic() + GRACE_SECONDS
+        while time.monotonic() < end:
+            process.poll()  # a leader nobody collected would keep the group alive
+            os.killpg(process.pid, 0)
+            time.sleep(0.05)
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
     except ProcessLookupError:
         pass
 
 
-def _run_step(step: list, deadline: float) -> bool:
-    """Run one step in its own process group; False when it had to be ended. In its own session it gets no Ctrl+C from the
-    terminal, so that is passed on."""
+def _wait_step(step: list, deadline: float, stop: threading.Event) -> Optional[int]:
+    """Run one step in its own process group; its exit status, None when it had to be ended. In its own session it gets no
+    Ctrl+C from the terminal, so that is passed on."""
     process = subprocess.Popen(step, start_new_session=True)
     try:
-        while time.monotonic() < deadline and not STOP.is_set():
+        while time.monotonic() < deadline and not stop.is_set():
             try:
-                process.wait(0.2)
-                return True
+                return process.wait(0.2)
             except subprocess.TimeoutExpired:
                 pass
     except KeyboardInterrupt:
         _end_group(process)
         raise
     _end_group(process)
-    return False
+    return None
+
+
+def _run_step(step: list, deadline: float) -> bool:
+    return _wait_step(step, deadline, STOP) is not None
+
+
+def installed_commit() -> Optional[str]:
+    """The git commit of this installation (pip notes it in direct_url.json), None when there is no such note."""
+    try:
+        return json.loads(importlib.metadata.distribution(PACKAGE).read_text("direct_url.json"))["vcs_info"]["commit_id"]
+    except (importlib.metadata.PackageNotFoundError, ValueError, TypeError, KeyError):
+        return None
+
+
+def rollback(commit: str, gui: bool) -> bool:
+    """Back to `commit`, with a time limit of its own. Nothing stops this one: half a way back is the worst place to be."""
+    step = ["pipx", "install", "--force", f"{install_spec(gui)}@{commit}"]
+    try:
+        return _wait_step(step, time.monotonic() + UPDATE_TIMEOUT, threading.Event()) == 0
+    except OSError:
+        return False
 
 
 def perform_update(target: str, console, api_base_url: str) -> str:

@@ -8,14 +8,17 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 import typer
 from rich.console import Console
@@ -63,6 +66,15 @@ def test_enabled_only_on_prod_without_opt_out(au, lgb_home, monkeypatch, how):
     assert au.enabled() is (how is None)
 
 
+@pytest.mark.parametrize("how", [None, *OFF])
+def test_the_version_is_asked_unless_the_person_turned_updating_off(au, lgb_home, monkeypatch, how):
+    """Off is no question at all, not even to say "there is a new version" (clarification 3); a test stage or a build with its own
+    server asks as before."""
+    if how:
+        OFF[how](monkeypatch, au)
+    assert au.asks_for_version() is (how not in ("switch", "opt-out-variable"))
+
+
 def test_the_switch_lives_in_config_json_and_keeps_the_rest(au, lgb_home):
     assert au.switch_on() is True                                          # on unless somebody turned it off
     settings.set_stage("prod")
@@ -84,19 +96,93 @@ def fake_prefix(monkeypatch, tmp_path, source=None, pip_args=(), raw=None):
 
 
 @pytest.mark.parametrize("appimage, source, pip_args, raw, kind", [
-    (True, f"linux-game-benchmark @ {GITHUB}", (), None, "appimage"),               # $APPIMAGE wins, also inside a pipx venv
+    ("own", f"linux-game-benchmark @ {GITHUB}", (), None, "appimage"),   # $APPIMAGE and an $APPDIR that holds this code win, also in a pipx venv
+    ("foreign-appdir", None, (), None, "none"), ("no-appdir", None, (), None, "none"),     # a child of another AppImage inherits APPIMAGE
     (False, f"linux-game-benchmark @ {GITHUB}", (), None, "pipx"), (False, f"linux-game-benchmark[gui] @ {GITHUB}", (), None, "pipx"),
     (False, GITHUB, (), None, "pipx"),
     (False, "/home/u/src/linuxgamebench", (), None, "none"), (False, "/home/u/src/linuxgamebench", ("--editable",), None, "none"),
     (False, GITHUB, ("--editable",), None, "none"), (False, "git+https://github.com/someone/linuxgamebench.git", (), None, "none"),
     (False, None, (), "{}", "none"), (False, None, (), "not json", "none"), (False, None, (), None, "none"),
-], ids=["appimage", "pipx-github", "pipx-github-gui", "pipx-github-bare", "pipx-folder", "pipx-folder-editable", "pipx-github-editable",
+], ids=["appimage", "foreign-appimage-with-its-appdir", "foreign-appimage-without-appdir", "pipx-github", "pipx-github-gui", "pipx-github-bare", "pipx-folder", "pipx-folder-editable", "pipx-github-editable",
         "pipx-other-repo", "pipx-empty-metadata", "pipx-broken-metadata", "plain-venv"])
-def test_install_kind(au, lgb_home, monkeypatch, tmp_path, appimage, source, pip_args, raw, kind):
+def test_install_kind(au, lgb_home, appimage_env, monkeypatch, tmp_path, appimage, source, pip_args, raw, kind):
     fake_prefix(monkeypatch, tmp_path, source, pip_args, raw)
-    if appimage:
+    if appimage == "own":
+        appimage_env(tmp_path / "App.AppImage")
+    elif appimage:
         monkeypatch.setenv("APPIMAGE", str(tmp_path / "App.AppImage"))
+        if appimage == "foreign-appdir":
+            monkeypatch.setenv("APPDIR", str(tmp_path / "other.AppDir"))
     assert au.install_kind() == kind
+
+
+# --- an AppImage is ours only when this code runs from it (clarification 1) ---
+
+def module_folder():
+    import linux_game_benchmark
+    return Path(linux_game_benchmark.__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("appdir", ["same", "link", "parent", "string-prefix", "foreign", "unset", "empty"],
+                         ids=["our-folder", "a-link-to-our-folder", "a-folder-above-ours", "a-name-that-only-starts-like-ours", "another-appimage",
+                              "no-appdir", "empty-appdir"])
+def test_own_appimage_needs_an_appdir_that_holds_this_code(au, lgb_home, monkeypatch, tmp_path, appdir):
+    """A child of a foreign AppImage inherits its $APPIMAGE. The file is ours only when $APPDIR is the folder we run from."""
+    here = module_folder()
+    (tmp_path / "link").symlink_to(here)
+    app = tmp_path / "Mine.AppImage"
+    app.write_bytes(OLD)
+    monkeypatch.setenv("APPIMAGE", str(app))
+    value = {"same": str(here), "link": str(tmp_path / "link"), "parent": str(here.parent), "string-prefix": str(here)[:-1],
+             "foreign": str(tmp_path / "other.AppDir"), "empty": ""}.get(appdir)
+    if value is not None:
+        monkeypatch.setenv("APPDIR", value)
+    ours = appdir in ("same", "link", "parent")
+    assert (au.own_appimage() == app) if ours else (au.own_appimage() is None)
+    assert au.install_kind() == ("appimage" if ours else "none")
+
+
+def test_an_appimage_that_is_started_through_a_link_is_replaced_where_it_really_is(au, rig, tmp_path, appimage_env):
+    link = tmp_path / "Link.AppImage"
+    link.symlink_to(rig.app)
+    appimage_env(link)
+    assert au.own_appimage() == rig.app.resolve()
+    rig.publish()
+    assert rig.update().status == "swapped" and link.is_symlink() and rig.app.read_bytes() == NEW
+
+
+def test_without_an_appimage_there_is_none_of_ours(au, lgb_home, monkeypatch):
+    monkeypatch.setenv("APPDIR", str(module_folder()))
+    assert au.own_appimage() is None and au.install_kind() == "none"
+
+
+@pytest.mark.parametrize("appdir", ["foreign", "unset"])
+def test_a_foreign_appimage_is_never_replaced_started_or_warned_about(au, rig, monkeypatch, tmp_path, appdir):
+    """We run inside something that started from another AppImage: its file is not ours to replace, neither now nor in the
+    background, and its folder is not ours to complain about."""
+    rig.publish()
+    other = tmp_path / "Other" / "Other.AppImage"
+    other.parent.mkdir()
+    other.write_bytes(OLD)
+    other.chmod(0o555)
+    other.parent.chmod(0o555)
+    monkeypatch.setenv("APPIMAGE", str(other))
+    if appdir == "foreign":
+        monkeypatch.setenv("APPDIR", str(tmp_path / "other.AppDir"))
+    else:
+        monkeypatch.delenv("APPDIR")
+    started, real = [], subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, *args, **kwargs: started.append(cmd) or real(cmd, *args, **kwargs))
+    try:
+        result = rig.update()
+        au.spawn_background()
+        hint = au.readonly_hint(TARGET)
+    finally:
+        other.parent.chmod(0o755)
+    assert result.status != "swapped" and not hint and not any("Other.AppImage" in str(cmd) for cmd in started)
+    assert other.read_bytes() == OLD and sorted(p.name for p in other.parent.iterdir()) == ["Other.AppImage"]
+    assert IMAGE not in [hit.rsplit("/", 1)[-1] for hit in rig.site.hits]         # not even downloaded
+    assert rig.app.read_bytes() == OLD
 
 
 # --- failures wait longer each time, a success forgets them ---
@@ -128,6 +214,15 @@ def test_a_success_forgets_the_failures(au, rig, monkeypatch):
     assert au.may_try(TARGET, now[0] + 2 * 3600) is True
 
 
+def test_the_failures_are_counted_per_version(au, lgb_home):
+    au.note_failure(TARGET)
+    au.note_failure(TARGET)                                                # two failures of this release: six hours
+    assert au.may_try("0.1.52", time.time()) is True                       # a newer release starts from scratch
+    au.note_failure("0.1.52")
+    now = time.time()
+    assert au.may_try("0.1.52", now) is False and au.may_try("0.1.52", now + 2 * 3600) is True      # its first: one hour, not six
+
+
 CHILD = ("import sys\nfrom linux_game_benchmark import autoupdate\nwith autoupdate.update_lock() as got:\n"
          "    print(got, flush=True)\n    sys.stdin.readline()\n")
 
@@ -156,8 +251,8 @@ def test_only_one_process_updates(au, lgb_home):
 @pytest.fixture
 def site():
     """The server's /downloads/ folder: files by name; `cut` ends the body early; `pause` holds the body back after that many
-    bytes until `gate` is opened, and again after twice as many until `gate2` is."""
-    s = types.SimpleNamespace(files={}, hits=[], cut=None, pause=None, first=threading.Event(), gate=threading.Event(),
+    bytes until `gate` is opened, and again after twice as many until `gate2` is; `trickle` sends 64 KiB per that many seconds."""
+    s = types.SimpleNamespace(files={}, hits=[], cut=None, pause=None, trickle=0, first=threading.Event(), gate=threading.Event(),
                               gate2=threading.Event())
 
     class Handler(BaseHTTPRequestHandler):
@@ -178,7 +273,14 @@ def site():
                         body = body[s.pause:]
                         s.first.set()
                         gate.wait(10)
-                self.wfile.write(body[:s.cut] if s.cut is not None and name == IMAGE else body)
+                if s.trickle and name == IMAGE:
+                    for start in range(0, len(body), 2**16):
+                        self.wfile.write(body[start:start + 2**16])
+                        self.wfile.flush()
+                        s.first.set()
+                        time.sleep(s.trickle)
+                else:
+                    self.wfile.write(body[:s.cut] if s.cut is not None and name == IMAGE else body)
             except OSError:
                 pass                                                       # the client went away (cancel)
 
@@ -196,7 +298,7 @@ def site():
 
 
 @pytest.fixture
-def rig(au, lgb_home, site, signer, monkeypatch):
+def rig(au, lgb_home, site, signer, monkeypatch, appimage_env):
     """An AppImage in ~/Applications (v0.1.50), the fake download folder as the prod server, key "a" as the release key."""
     monkeypatch.setattr("linux_game_benchmark.signature.PUBLIC_KEY", signer.pub("a"))
     monkeypatch.setitem(Settings.STAGES, "prod", f"{site.url}/api/v1")
@@ -204,7 +306,7 @@ def rig(au, lgb_home, site, signer, monkeypatch):
     app.parent.mkdir()
     app.write_bytes(OLD)
     app.chmod(0o755)
-    monkeypatch.setenv("APPIMAGE", str(app))
+    appimage_env(app)
     r = types.SimpleNamespace(app=app, site=site)
 
     def publish(image=NEW, sig="good", sha="good"):
@@ -250,12 +352,24 @@ def disk_full(mp):
                                                                  f_files=0, f_ffree=0))
 
 
+def full_disk(mp):
+    """The check before the download passes, then the kernel itself says "No space left on device" at the first write: the temp
+    file exists beside the app (a real one), but what is written to it goes to /dev/full."""
+    real = tempfile.mkstemp
+
+    def mkstemp(prefix, dir):
+        descriptor, name = real(prefix=prefix, dir=dir)
+        os.close(descriptor)
+        return os.open("/dev/full", os.O_WRONLY), name
+    mp.setattr(tempfile, "mkstemp", mkstemp)
+
+
 FAILS = {   # what is wrong -> how the world looks (publish arguments, a function that changes the rest)
     "no-signature": (dict(sig=None), None), "no-sha256": (dict(sha=None), None),
     "wrong-signature": (dict(sig="other"), None), "wrong-sha256": (dict(sha="other"), None),
     "download-cut-off": ({}, lambda r, mp: setattr(r.site, "cut", len(NEW) // 2)),
     "server-down": ({}, lambda r, mp: mp.setitem(Settings.STAGES, "prod", "http://127.0.0.1:9/api/v1")),
-    "disk-full": ({}, lambda r, mp: disk_full(mp)),
+    "disk-full": ({}, lambda r, mp: disk_full(mp)), "disk-fills-up-while-writing": ({}, lambda r, mp: full_disk(mp)),
     "self-check-fails": (dict(image=script(TARGET, ok=False)), None), "self-check-says-older": (dict(image=script("0.1.49")), None),
     "not-a-program": (dict(image=b"\x7fELF not really"), None),
 }
@@ -299,26 +413,29 @@ def test_cancel_stops_the_download_without_waiting_for_the_rest(au, rig, site):
     rig.untouched()
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
-def test_a_folder_that_cannot_be_written_gets_a_hint_not_an_error(au, rig):
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+@pytest.mark.parametrize("locked", ["folder", "file"])
+def test_a_file_that_cannot_be_replaced_gets_a_hint_not_an_error(au, rig, locked):
     rig.publish()
-    rig.app.parent.chmod(0o555)
+    path = rig.app.parent if locked == "folder" else rig.app          # a read-only file in a folder that is writable
+    path.chmod(0o555)
     try:
         first, second = rig.update(), rig.update()
     finally:
-        rig.app.parent.chmod(0o755)
-    assert first.status == second.status == "readonly"                     # not "waiting": it is no failure
+        path.chmod(0o755)
+    assert first.status == second.status == "readonly"
     assert f"{rig.site.url}/faq.html#install-gui" in first.text and rig.app.read_bytes() == OLD
+    assert rig.update().status == "swapped"                                # writable again: no hour to wait, a hint is no failure
 
 
-def test_temp_files_of_older_attempts_go_after_a_day(au, rig):
+def test_temp_files_of_older_attempts_go_after_an_hour(au, rig):
     rig.publish()
-    old, fresh = rig.app.parent / ".lgb-download.old", rig.app.parent / ".lgb-download.fresh"
-    for path in (old, fresh):
+    paths = {name: rig.app.parent / f".lgb-download.{name}" for name in ("old", "recent", "fresh")}
+    for (name, age), path in zip((("old", 2 * 3600), ("recent", 1200), ("fresh", 0)), paths.values()):
         path.write_bytes(b"x")
-    os.utime(old, (time.time() - 2 * 86400,) * 2)
+        os.utime(path, (time.time() - age,) * 2)
     assert rig.update().status == "swapped"
-    assert not old.exists() and fresh.exists()
+    assert not paths["old"].exists() and paths["recent"].exists() and paths["fresh"].exists()      # another process may still write
 
 
 @pytest.mark.parametrize("missing", ["sig", "sha"])
@@ -355,9 +472,10 @@ ENV_CLEAN = ('for v in PYTHONHOME LD_LIBRARY_PATH APPDIR APPIMAGE ARGV0 OWD; do 
     ('echo "LGB-SELF-CHECK 0.1.50"', "0.1.51", False), ('echo "LGB-SELF-CHECK 0.1.9"', "0.1.10", False),
     ('echo "LGB-SELF-CHECK 0.1.10"', "0.1.9", True), ('echo "LGB-SELF-CHECK abc"', "0.1.51", False),
     ("exit 1", "0.1.51", False), ("exit 0", "0.1.51", False), ('echo "hello"', "0.1.51", False),
+    ('echo "LGB-SELF-CHECK 0.1.51"; exit 1', "0.1.51", False),
     ('[ "$1" = self-check ] || exit 1; echo "LGB-SELF-CHECK 0.1.51"', "0.1.51", True), (ENV_CLEAN, "0.1.51", True),
-], ids=["same", "newer", "older", "numeric-older", "numeric-newer", "no-version", "crash", "silent", "other-output", "gets-the-argument",
-        "clean-environment"])
+], ids=["same", "newer", "older", "numeric-older", "numeric-newer", "no-version", "crash", "silent", "other-output", "right-line-but-crash",
+        "gets-the-argument", "clean-environment"])
 def test_self_check(au, lgb_home, monkeypatch, tmp_path, body, target, ok):
     for name in ("PYTHONHOME", "LD_LIBRARY_PATH", "APPDIR", "ARGV0", "OWD"):
         monkeypatch.setenv(name, "/from/the/appimage")
@@ -374,15 +492,107 @@ def test_self_check_of_something_that_cannot_run_is_false(au, lgb_home, tmp_path
     assert au.self_check(tmp_path / "junk", TARGET) is False and au.self_check(tmp_path / "missing", TARGET) is False
 
 
-# --- pipx: through self_update.perform_update, with the same lock and waiting time ---
+# --- no update next to a benchmark: lgb benchmark holds benchmark.lock shared, autoupdate-run asks for it ---
+
+def test_the_guard_holds_the_lock_shared_and_lets_go(au, lgb_home, lock_state):
+    assert lock_state() == "free free"
+    with au.benchmark_guard():
+        assert lock_state() == "held free"                                 # not exclusive: two benchmarks may run side by side
+    assert lock_state() == "free free"                                     # and nothing is left behind
+
+
+def test_benchmark_running_sees_a_benchmark_of_another_process(au, lgb_home, lock_state, benchmark_lock):
+    assert au.benchmark_running() is False and lock_state() == "free free"  # asking does not keep the lock
+    child = benchmark_lock()
+    assert au.benchmark_running() is True
+    child.kill()
+    child.wait()
+    assert au.benchmark_running() is False                                 # a dead process holds nothing
+
+
+def test_the_guard_never_gets_in_the_way(au, lgb_home, monkeypatch, tmp_path):
+    (tmp_path / "file").write_text("x")
+    monkeypatch.setattr(Settings, "CONFIG_DIR", tmp_path / "file" / "lgb")  # a folder that cannot be made: no lock possible
+    with au.benchmark_guard():
+        ran = au.benchmark_running()
+    assert ran is False
+    with pytest.raises(KeyError), au.benchmark_guard():                    # what the benchmark itself raises passes through
+        raise KeyError("benchmark")
+
 
 @pytest.fixture
-def pipx_world(au, su, lgb_home, monkeypatch):
-    calls, out = [], io.StringIO()
+def autoupdate_run(au, rig, monkeypatch):
+    """(lgb autoupdate-run, [what update_appimage answered]) against the fake server, which announces TARGET."""
+    from linux_game_benchmark import cli
+    rig.site.files["version"] = json.dumps({"version": TARGET}).encode()
+    seen, real = [], au.update_appimage
+    monkeypatch.setattr(au, "update_appimage", lambda *args, **kwargs: seen.append(real(*args, **kwargs)) or seen[-1])
+    return cli.autoupdate_run, seen
 
-    def run(outcome="UPDATED"):
-        monkeypatch.setattr(su, "perform_update", lambda target, console, api_base_url: calls.append((target, api_base_url)) or getattr(su, outcome))
+
+@pytest.mark.parametrize("running", [True, False], ids=["benchmark-running", "nothing-running"])
+def test_autoupdate_run_does_not_even_ask_while_a_benchmark_runs(au, rig, autoupdate_run, benchmark_lock, running):
+    run, seen = autoupdate_run
+    rig.publish()
+    if running:
+        benchmark_lock()
+    run()
+    if running:
+        assert rig.site.hits == [] and "failures" not in au.load_state()  # no version question, no download, no failure noted
+        rig.untouched()
+    else:
+        assert rig.app.read_bytes() == NEW                                 # the same run updates when nothing is going on
+
+
+def test_a_benchmark_that_starts_during_the_download_ends_it(au, rig, autoupdate_run, benchmark_lock):
+    run, seen = autoupdate_run
+    rig.publish(script(TARGET, size=8 * 2**20))
+    rig.site.trickle = 0.05                                                # 128 pieces: the whole file takes over six seconds
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert rig.site.first.wait(10)
+        benchmark_lock()
+        worker.join(3)
+        assert not worker.is_alive() and [r.status for r in seen] == ["cancelled"]
+    finally:
+        worker.join(20)                                                    # an update that goes on must not outlive the test
+    rig.untouched()
+    assert "failures" not in au.load_state() and au.may_try(TARGET, time.time()) is True      # a benchmark is no failure
+
+
+# --- pipx: through self_update.perform_update, with the same lock and waiting time ---
+
+COMMIT, NEW_COMMIT = "0123456789abcdef0123456789abcdef01234567", "f" * 40
+
+
+@pytest.fixture
+def pipx_world(au, su, lgb_home, monkeypatch, tmp_path):
+    """update_pipx with perform_update, the self-check of the new `lgb` and the rollback as recorders. The installed package's
+    metadata (direct_url.json) names COMMIT; perform_update changes it to NEW_COMMIT, as a real update does.
+    run(outcome, checked=True, rolled_back=True, commit=COMMIT); then run.checks and run.rollbacks hold what was asked."""
+    calls, out = [], io.StringIO()
+    dist = tmp_path / "site" / "linux_game_benchmark-0.1.50.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: linux-game-benchmark\nVersion: 0.1.50\n")
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+
+    def write(commit):
+        (dist / "direct_url.json").unlink(missing_ok=True)
+        if commit:
+            (dist / "direct_url.json").write_text(json.dumps({"url": GITHUB[4:], "vcs_info": {"vcs": "git", "commit_id": commit}}))
+
+    def run(outcome="UPDATED", checked=True, rolled_back=True, commit=COMMIT):
+        def perform(target, console, api_base_url):
+            calls.append((target, api_base_url))
+            write(NEW_COMMIT)
+            return getattr(su, outcome)
+        write(commit)
+        monkeypatch.setattr(su, "perform_update", perform)
+        monkeypatch.setattr(au, "self_check", lambda candidate, target: run.checks.append((candidate, target)) or checked)
+        monkeypatch.setattr(su, "rollback", lambda commit, gui: run.rollbacks.append((commit, gui)) or rolled_back, raising=False)
         return au.update_pipx(TARGET, Console(file=out, width=1000), API)
+    run.checks, run.rollbacks = [], []
     return calls, out, run
 
 
@@ -431,13 +641,203 @@ def test_restart_that_cannot_exec_asks_to_run_again_and_ends_with_0(au, lgb_home
     assert stop.value.exit_code == 0 and re.search(r"\brun\b.*\bagain\b", capsys.readouterr().out.lower())
 
 
-def test_spawn_background_starts_the_app_detached(au, lgb_home, monkeypatch):
+def test_spawn_background_starts_the_app_detached(au, lgb_home, appimage_env, monkeypatch):
     seen = []
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kwargs: seen.append((list(cmd), kwargs)))
     au.spawn_background()
     assert seen == []                                                      # no $APPIMAGE, nothing to start
-    monkeypatch.setenv("APPIMAGE", "/x/App.AppImage")
+    appimage_env("/x/App.AppImage")
+    for name in ("PYTHONHOME", "LD_LIBRARY_PATH"):
+        monkeypatch.setenv(name, "/from/the/appimage")
     au.spawn_background()
     ((cmd, kwargs),) = seen
     assert cmd == ["/x/App.AppImage", "autoupdate-run"] and kwargs["start_new_session"] is True
     assert all(kwargs[name] == subprocess.DEVNULL for name in ("stdin", "stdout", "stderr"))
+    assert kwargs["env"].get("PATH") == os.environ["PATH"] and not {"PYTHONHOME", "LD_LIBRARY_PATH", "APPIMAGE", "APPDIR"} & set(kwargs["env"])
+
+
+def test_a_new_version_that_runs_is_kept(au, su, pipx_world):
+    calls, out, run = pipx_world
+    settings.ensure_config_dir()
+    (settings.CONFIG_DIR / "autoupdate.json").write_text(json.dumps({"version": TARGET, "failures": 2, "failed_at": time.time() - 7 * 3600}))
+    assert run("UPDATED") == su.UPDATED and run.rollbacks == []
+    assert "failures" not in au.load_state()                               # the earlier failures are history
+    assert run.checks == [(Path(sys.executable).with_name("lgb"), "0")]    # the lgb the update has just installed, any version will do
+    assert au.may_try(TARGET, time.time()) is True
+
+
+def test_nothing_is_checked_when_nothing_was_installed(au, su, pipx_world):
+    calls, out, run = pipx_world
+    assert run("NOT_UPDATED") == su.NOT_UPDATED and run.checks == [] and run.rollbacks == []
+
+
+def test_a_new_version_that_does_not_run_goes_back_to_the_commit_from_before_the_update(au, su, pipx_world):
+    """A broken release must not lock every pipx client out without a click: the commit is read before the update changes it."""
+    calls, out, run = pipx_world
+    assert run("UPDATED", checked=False) == su.NOT_UPDATED
+    assert run.rollbacks == [(COMMIT, update_info.has_gui())]
+    assert au.may_try(TARGET, time.time()) is False                        # a failure: this version waits its hour
+    assert run("UPDATED") == su.NOT_UPDATED and len(calls) == 1            # and does not install again at once
+
+
+@pytest.mark.parametrize("commit, rolled_back", [(None, True), (COMMIT, False)], ids=["no-commit-known", "rollback-fails"])
+def test_without_a_way_back_the_person_gets_the_hand_command(au, su, pipx_world, commit, rolled_back):
+    calls, out, run = pipx_world
+    assert run("UPDATED", checked=False, commit=commit, rolled_back=rolled_back) == su.NOT_UPDATED
+    assert run.rollbacks == ([(COMMIT, update_info.has_gui())] if commit else [])
+    assert update_info.manual_command() in out.getvalue() and au.may_try(TARGET, time.time()) is False
+
+
+# --- edges the review found (idea 021, round 3) ---
+
+def test_a_cancel_before_the_start_asks_the_server_nothing(au, rig):
+    cancel = threading.Event()
+    cancel.set()
+    assert rig.update(cancel).status == "cancelled" and rig.site.hits == []
+    rig.untouched()
+
+
+def test_a_cancel_during_the_self_check_means_no_swap(au, rig, monkeypatch):
+    rig.publish()
+    cancel, real = threading.Event(), au.self_check
+    monkeypatch.setattr(au, "self_check", lambda candidate, target: cancel.set() or real(candidate, target))
+    assert rig.update(cancel).status == "cancelled"
+    rig.untouched()
+
+
+def test_force_skips_the_waiting_time_of_an_earlier_failure(au, rig):
+    for _ in range(3):
+        au.note_failure(TARGET)
+    rig.publish()
+    assert rig.update().status == "waiting"
+    assert rig.update(force=True).status == "swapped" and rig.app.read_bytes() == NEW
+
+
+@pytest.mark.parametrize("state", [{"version": TARGET, "failures": "x", "failed_at": 1}, {"version": TARGET, "failures": 1, "failed_at": "yesterday"},
+                                   {"version": TARGET, "failures": None, "failed_at": None}, {"version": [TARGET], "failures": 1}],
+                         ids=["count-is-text", "time-is-text", "nulls", "version-is-a-list"])
+def test_a_damaged_state_file_never_makes_the_update_raise(au, rig, state):
+    settings.ensure_config_dir()
+    (settings.CONFIG_DIR / "autoupdate.json").write_text(json.dumps(state))
+    rig.publish()
+    assert rig.update().status == "swapped"                                # no exception for the GUI worker and the service, and no refusal
+    assert rig.app.read_bytes() == NEW
+
+
+def test_a_failure_dated_in_the_future_does_not_block_for_ever(au, lgb_home):
+    settings.ensure_config_dir()                                           # the clock was set back
+    (settings.CONFIG_DIR / "autoupdate.json").write_text(json.dumps({"version": TARGET, "failures": 1, "failed_at": time.time() + 10 * 86400}))
+    assert au.may_try(TARGET, time.time()) is True
+
+
+def test_with_a_pending_update_the_failures_stay_until_the_service_has_proven_the_new_version(au, rig, lgb_home):
+    settings.ensure_config_dir()
+    (settings.CONFIG_DIR / "autoupdate.json").write_text(json.dumps({"version": TARGET, "failures": 1, "failed_at": time.time() - 7200}))
+    rig.publish()
+    assert rig.update(keep_backup=True, pending=lgb_home / "pending").status == "swapped"
+    assert au.load_state()["failures"] == 1                                # the service forgets them after two minutes of running
+
+
+def test_the_swap_has_its_way_back_in_place_before_the_new_file_is(au, rig, lgb_home, monkeypatch):
+    """A power cut between the swap and the note would leave a new app that nobody can take back."""
+    rig.publish()
+    pending, backup, seen, real = lgb_home / "pending", rig.app.with_name(rig.app.name + ".bak"), [], os.replace
+
+    def replace(source, destination, *args, **kwargs):
+        if Path(destination) == rig.app:
+            seen.append((pending.exists(), backup.exists()))
+        return real(source, destination, *args, **kwargs)
+    monkeypatch.setattr(os, "replace", replace)
+    assert rig.update(keep_backup=True, pending=pending).status == "swapped"
+    assert seen == [(True, True)]
+
+
+def test_the_backup_is_a_copy_where_the_file_system_has_no_hard_links(au, rig, lgb_home, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise OSError(1, "Operation not permitted")
+    monkeypatch.setattr(os, "link", refuse)
+    rig.publish()
+    assert rig.update(keep_backup=True, pending=lgb_home / "pending").status == "swapped"
+    backup = rig.app.with_name(rig.app.name + ".bak")
+    assert backup.read_bytes() == OLD and os.access(backup, os.X_OK) and rig.app.read_bytes() == NEW
+
+
+@pytest.mark.parametrize("spare, status", [(-1, "refused"), (1, "swapped")], ids=["one-byte-short", "just-enough"])
+def test_the_download_keeps_a_spare_of_free_disk_space(au, rig, monkeypatch, spare, status):
+    rig.publish()
+    free = len(NEW) + au.SPARE_BYTES + spare
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: types.SimpleNamespace(total=2**40, used=0, free=free))
+    assert au.SPARE_BYTES >= 2**20 and rig.update().status == status
+
+
+def test_a_download_declared_larger_than_the_limit_starts_no_file(au, rig, monkeypatch):
+    rig.publish(script(TARGET, size=200_000))
+    monkeypatch.setattr(au, "MAX_IMAGE_BYTES", 100_000)
+    made, real = [], tempfile.mkstemp
+    monkeypatch.setattr(tempfile, "mkstemp", lambda **kwargs: made.append(1) or real(**kwargs))
+    assert rig.update().status == "refused" and made == []
+    rig.untouched()
+
+
+def test_a_body_that_grows_past_the_limit_without_saying_so_is_cut_off(au, tmp_path, monkeypatch):
+    monkeypatch.setattr(au, "MAX_IMAGE_BYTES", 2500)
+    body = types.SimpleNamespace(iter_bytes=lambda size: iter([b"x" * 1000] * 5))
+    with open(tmp_path / "out", "wb") as out, pytest.raises(au.UpdateRefused):
+        au._receive(body, out, threading.Event())
+
+
+@pytest.mark.parametrize("note", [".sha256", ".sig"])
+def test_a_note_that_is_too_long_ends_the_update_before_the_big_download(au, rig, note):
+    rig.publish()
+    rig.site.files[IMAGE + note] += b"#" * 70_000
+    assert rig.update().status == "refused" and IMAGE not in [hit.rsplit("/", 1)[-1] for hit in rig.site.hits]
+
+
+def test_the_download_is_on_disk_before_it_is_swapped_in(au, rig, monkeypatch):
+    rig.publish()
+    synced, real = [], os.fsync
+    monkeypatch.setattr(os, "fsync", lambda descriptor: synced.append(descriptor) or real(descriptor))
+    assert rig.update().status == "swapped" and synced
+
+
+def test_every_request_has_a_time_limit(au, rig, monkeypatch):
+    seen, real = [], httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: seen.append(kwargs.get("timeout")) or real(*args, **kwargs))
+    monkeypatch.setattr(au, "HTTP_TIMEOUT", 7.5)
+    rig.publish()
+    assert rig.update().status == "swapped" and seen and set(seen) == {7.5}
+
+
+def test_the_time_limits_are_the_documented_ones(au, su):
+    assert (au.SELF_CHECK_TIMEOUT, au.TEMP_MAX_AGE, su.UPDATE_TIMEOUT, su.GRACE_SECONDS) == (120, 3600, 240, 30)
+    assert au.WAITS == (3600, 6 * 3600, 24 * 3600)
+
+
+def test_a_self_check_that_hangs_is_ended_with_everything_it_started(au, lgb_home, monkeypatch, tmp_path, gone):
+    monkeypatch.setattr(au, "SELF_CHECK_TIMEOUT", 0.5)
+    candidate, pidfile = tmp_path / "candidate", tmp_path / "child.pid"
+    candidate.write_text(f'#!/bin/sh\nsleep 3141 &\necho $! > "{pidfile}"\nwait\n')       # an AppImage is more than one process
+    candidate.chmod(0o755)
+    assert au.self_check(candidate, TARGET) is False
+    assert gone(int(pidfile.read_text()))
+
+
+@pytest.mark.parametrize("extract, exit_code", [("1", 0), ("1", 1), (None, 0)], ids=["extract-and-run", "extract-and-run-rejected", "normal"])
+def test_self_check_unpacks_beside_the_target_and_leaves_nothing_behind(au, lgb_home, monkeypatch, tmp_path, extract, exit_code):
+    """Without FUSE the AppImage unpacks itself to TMPDIR (500 MB each time): a rejected candidate must not leave that in /tmp."""
+    folder, seen = tmp_path / "Applications", tmp_path / "seen"
+    folder.mkdir()
+    candidate = folder / ".lgb-download.x"
+    candidate.write_text(f'#!/bin/sh\nprintf "%s" "$TMPDIR" > "{seen}"\nmkdir -p "$TMPDIR/sub" && echo x > "$TMPDIR/sub/inner"\n'
+                         f'echo "LGB-SELF-CHECK 0.1.51"\nexit {exit_code}\n')
+    candidate.chmod(0o755)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "outside"))
+    if extract:
+        monkeypatch.setenv("APPIMAGE_EXTRACT_AND_RUN", extract)
+    assert au.self_check(candidate, "0.1.51") is (exit_code == 0)
+    tmpdir = Path(seen.read_text())
+    if extract:
+        assert tmpdir.parent == folder and tmpdir.name.startswith(".lgb-check.")
+    else:
+        assert tmpdir == tmp_path / "outside"                              # no TMPDIR of ours without the variable
+    assert list(folder.iterdir()) == [candidate]

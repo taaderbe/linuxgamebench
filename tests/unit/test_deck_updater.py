@@ -3,6 +3,8 @@ never does, what ends the service, and the way back from an AppImage that does n
 (autoupdate.update_appimage); the guard script runs for real, with /bin/sh and shell scripts as AppImages."""
 
 import importlib
+import json
+import re
 import subprocess
 import threading
 import time
@@ -10,7 +12,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from typer.testing import CliRunner
+
+from linux_game_benchmark.api import client as api_client
 from linux_game_benchmark.api.client import BenchmarkAPIClient
+from linux_game_benchmark.config.settings import settings
+from linux_game_benchmark.deck import cli as deck_cli
 from linux_game_benchmark.deck import config as deck_config
 from linux_game_benchmark.deck import setup as deck_setup
 from linux_game_benchmark.deck.config import DeckConfig
@@ -41,7 +48,7 @@ class Inline:
 
 
 @pytest.fixture
-def rig(lgb_home, monkeypatch):
+def rig(lgb_home, monkeypatch, appimage_env):
     """A service started by systemd from an AppImage with a guard script, a newer version on the server and a download that
     works. The updater is made at the first tick, so a test can still change the world; r.tick(s): s seconds after the start."""
     au = importlib.import_module("linux_game_benchmark.autoupdate")
@@ -51,9 +58,9 @@ def rig(lgb_home, monkeypatch):
     (data / "update-guard.sh").write_text("exit 0\n")
     app = lgb_home / "LinuxGameBench.AppImage"
     app.write_bytes(b"app")
-    monkeypatch.setenv("APPIMAGE", str(app))
+    appimage_env(app)
     monkeypatch.setenv("INVOCATION_ID", "0123456789abcdef")
-    r = SimpleNamespace(data=data, au=au, checks=[], updates=[], busy=False, newer=TARGET, status="swapped", up=None,
+    r = SimpleNamespace(data=data, au=au, checks=[], updates=[], cancel_states=[], busy=False, newer=TARGET, status="swapped", up=None,
                         start=time.time(), started=threading.Event(), saw_cancel=threading.Event(), block=False)
 
     def check(self):
@@ -62,11 +69,14 @@ def rig(lgb_home, monkeypatch):
             raise r.newer
         return r.newer
 
-    def update(target, cancel, keep_backup=False, pending=None):
+    def update(target, cancel, keep_backup=False, pending=None, **kw):
         r.updates.append((target, keep_backup, str(pending)))
+        r.cancel_states.append(cancel.is_set())
         r.started.set()
         if r.block and cancel.wait(5):
-            r.saw_cancel.set()
+            r.saw_cancel.set()                                      # only the service can have set it: a busy machine
+        if r.status == "cancelled":
+            cancel.set()                                            # what a cancelled download leaves behind
         if isinstance(r.status, Exception):
             raise r.status
         return au.Result(r.status, "")
@@ -165,8 +175,8 @@ def test_it_never_downloads_without_what_it_needs(rig, monkeypatch, how):
 
 def test_a_service_that_ran_two_minutes_forgets_the_pending_update(rig):
     rig.newer = None
-    for name in ("update-pending", "update-tries"):
-        (rig.data / name).write_text("1")
+    (rig.data / "update-pending").write_text(settings.CLIENT_VERSION + "\n")        # the version that is running is the one that was pending
+    (rig.data / "update-tries").write_text("1")
     rig.tick(0)
     rig.tick(60)
     assert (rig.data / "update-pending").exists() and (rig.data / "update-tries").exists()
@@ -227,10 +237,10 @@ def test_the_loop_ends_when_the_updater_says_so(tmp_path):
 # --- the way back, without Python: the script that runs before every start of an AppImage service ---
 
 @pytest.fixture
-def guard(lgb_home, monkeypatch):
+def guard(lgb_home, monkeypatch, appimage_env):
     app = lgb_home / "Applications" / "LinuxGameBench.AppImage"
     app.parent.mkdir()
-    monkeypatch.setenv("APPIMAGE", str(app))
+    appimage_env(app)
     assert deck_setup.install_service(enable=False)[0]              # writes the unit and the guard script, starts nothing
     data = deck_config.data_dir()
     old, new = b"#!/bin/sh\necho old\n", b"#!/bin/sh\necho new\n"
@@ -244,7 +254,7 @@ def guard(lgb_home, monkeypatch):
 
 
 def test_the_unit_runs_the_guard_before_the_service_only_for_an_appimage(guard, monkeypatch):
-    assert f'ExecStartPre=/bin/sh "{guard.data / "update-guard.sh"}" "{guard.app}" "{guard.data}"\n' in deck_setup.unit_text()
+    assert f'ExecStartPre=-/bin/sh "{guard.data / "update-guard.sh"}" "{guard.app}" "{guard.data}"\n' in deck_setup.unit_text()
     monkeypatch.delenv("APPIMAGE")
     assert "ExecStartPre" not in deck_setup.unit_text()
 
@@ -275,3 +285,234 @@ def test_the_guard_never_stops_the_service_from_starting(guard, how):
     assert [guard.start(args) for _ in range(5)] == [0] * 5
     if how != "garbage-counter":
         assert guard.app.read_bytes() == guard.new                  # nothing to go back to: the app stays, nothing is deleted
+
+
+def test_an_install_from_an_appimage_ends_with_the_guard_and_the_update_on(lgb_home, appimage_env, monkeypatch):
+    """What the button and curl | bash both end in (deck setup --yes calls this): on a fresh home, with nothing chosen."""
+    au = importlib.import_module("linux_game_benchmark.autoupdate")
+    updater = importlib.import_module("linux_game_benchmark.deck.updater")
+    app = lgb_home / "Applications" / "LinuxGameBench.AppImage"
+    appimage_env(app)
+    monkeypatch.setenv("INVOCATION_ID", "0123456789abcdef")                    # as the unit starts it
+    assert not settings.CONFIG_FILE.exists() and deck_setup.install_service(enable=False)[0]
+    unit = deck_setup.unit_path().read_text()
+    # the dash: a guard that is gone must never keep the service from starting (systemd ignores the failure of such a line)
+    assert f'ExecStartPre=-/bin/sh "{deck_setup.guard_path()}" "{app}" "{deck_config.data_dir()}"\n' in unit and deck_setup.guard_path().is_file()
+    assert "StartLimitIntervalSec=0" in unit.split("[Service]")[0]             # [Unit]: systemd ignores it in [Service]
+    assert au.switch_on() and au.enabled() and updater.DeckUpdater._allowed()
+
+
+# --- lgb deck update | autoupdate | status | remove: the real commands, systemd and the download as fakes ---
+
+@pytest.fixture
+def deck_world(lgb_home, monkeypatch, appimage_env, service_guard):
+    """seen: the version questions, downloads (with their cancel events) and service restarts the commands made. A newer version
+    is announced; seen.hook(cancel), if set, plays the download and answers its Result."""
+    au = importlib.import_module("linux_game_benchmark.autoupdate")
+    seen = SimpleNamespace(checks=[], updates=[], cancels=[], restarts=[], games=set(), au=au, hook=None, guard=service_guard)
+    appimage_env(lgb_home / "LinuxGameBench.AppImage")
+
+    def update(target, cancel, **kw):
+        seen.updates.append((target, kw))
+        seen.cancels.append(cancel)
+        return seen.hook(cancel) if seen.hook else au.Result("swapped", "")
+    monkeypatch.setattr(api_client, "check_for_updates", lambda: seen.checks.append(1) or TARGET)
+    monkeypatch.setattr(au, "update_appimage", update)
+    monkeypatch.setattr(deck_setup, "restart_service", lambda: seen.restarts.append(1))
+    monkeypatch.setattr(deck_setup, "service_state", lambda: "active")
+    monkeypatch.setattr(deck_setup, "_systemctl", lambda *args: SimpleNamespace(stdout="", stderr="", returncode=0))   # never the PC's
+    monkeypatch.setattr("linux_game_benchmark.deck.game.running_steam_games", lambda: seen.games)
+    monkeypatch.setattr(deck_cli, "detect_steam_deck", lambda: DeckInfo(is_deck=True, model="LCD", steamos_version="3.8", game_mode=False))
+    monkeypatch.setattr(deck_cli, "GamepadReader", lambda: SimpleNamespace(rescan=lambda: [], close=lambda: None, denied=[]))
+    seen.deck = lambda *args: CliRunner().invoke(deck_cli.deck_app, list(args))
+    return seen
+
+
+def write_phase(phase, age=0):
+    """What the service last wrote; `age` seconds ago (a service that died leaves its last phase behind for ever)."""
+    deck_config.data_dir().mkdir(parents=True, exist_ok=True)
+    (deck_config.data_dir() / "status.json").write_text(json.dumps({"time": time.time() - age, "phase": phase}))
+
+
+@pytest.mark.parametrize("world, goes", [
+    (lambda w, mp: write_phase("idle"), True), (lambda w, mp: None, True), (lambda w, mp: w.au.set_enabled(False), True),
+    (lambda w, mp: write_phase("recording"), False), (lambda w, mp: write_phase("pending"), False),
+    (lambda w, mp: w.games.add(1245620), False), (lambda w, mp: mp.setenv("LGB_STAGE", "dev"), False),
+    (lambda w, mp: mp.delenv("APPIMAGE"), False), (lambda w, mp: w.guard(), True), (lambda w, mp: write_phase("recording", age=300), True),
+], ids=["idle", "no-status-yet", "switch-off-is-an-explicit-wish", "recording", "cancel-window-open", "game-running", "not-prod", "not-an-appimage",
+        "the-service-guard-is-there", "status-of-a-service-that-has-died"])
+def test_deck_update_runs_when_asked_and_refuses_when_busy_or_not_the_release(deck_world, monkeypatch, world, goes):
+    world(deck_world, monkeypatch)
+    result = deck_world.deck("update")
+    assert (result.exit_code == 0) is goes
+    assert [update[0] for update in deck_world.updates] == ([TARGET] if goes else []) and len(deck_world.restarts) == goes
+    assert len(deck_world.checks) == goes                                    # refused: not even the question
+
+
+def test_deck_autoupdate_and_lgb_config_are_one_switch(deck_world):
+    from linux_game_benchmark.cli import app
+    au = deck_world.au
+    assert deck_world.deck("autoupdate", "off").exit_code == 0 and au.switch_on() is False
+    assert json.loads(settings.CONFIG_FILE.read_text())["autoupdate"] is False            # the key `lgb config autoupdate` writes
+    assert re.search(r"auto-?update\W+off", CliRunner().invoke(app, ["config"]).output, re.I)
+    assert CliRunner().invoke(app, ["config", "autoupdate", "on"]).exit_code == 0 and au.switch_on() is True
+    assert deck_world.deck("autoupdate", "maybe").exit_code != 0 and au.switch_on() is True
+
+
+def test_deck_status_names_version_auto_update_and_last_check(deck_world):
+    shown = lambda: " ".join(deck_world.deck("status").output.split())
+    assert settings.CLIENT_VERSION in shown() and re.search(r"auto-?update: on", shown()) and "last check: never" in shown()
+    deck_world.au.note_check()
+    deck_world.au.set_enabled(False)
+    assert re.search(r"auto-?update: off", shown()) and re.search(r"last check: \d{4}-\d\d-\d\d \d\d:\d\d", shown())
+
+
+def test_deck_remove_takes_the_guard_with_it_and_leaves_the_recordings(deck_world):
+    assert deck_setup.install_service(enable=False)[0] and deck_setup.guard_path().is_file()
+    recording = deck_config.queue_dir() / "20261102" / "meta.json"
+    recording.parent.mkdir(parents=True)
+    recording.write_text("{}")
+    result = deck_world.deck("remove")
+    assert result.exit_code == 0 and "update-guard.sh" in "".join(result.output.split())          # the console wraps long paths
+    assert not deck_setup.guard_path().exists() and not deck_setup.unit_path().exists() and recording.exists()
+
+
+# --- the review's findings: what `deck update` and the service do when a game starts, and the way back (idea 021, round 3) ---
+
+def test_deck_update_keeps_the_way_back_and_ignores_the_waiting_time(deck_world):
+    assert deck_world.deck("update").exit_code == 0
+    ((target, kwargs),) = deck_world.updates
+    assert kwargs.get("keep_backup") is True and kwargs.get("pending") == deck_config.data_dir() / "update-pending"
+    assert kwargs.get("force") is True                                        # the person asked: an earlier failure's hour does not apply
+
+
+def test_a_game_that_starts_during_the_download_cancels_it(deck_world):
+    def download(cancel):
+        deck_world.games.add(1245620)                                         # the player starts a game during the 130 MB
+        return deck_world.au.Result("cancelled" if cancel.wait(10) else "swapped", "")
+    deck_world.hook = download
+    deck_world.deck("update")
+    assert deck_world.cancels[0].is_set() and deck_world.restarts == []
+
+
+def test_a_game_that_starts_after_the_swap_keeps_the_service_running_until_it_is_over(deck_world):
+    deck_world.hook = lambda cancel: deck_world.games.add(1245620) or deck_world.au.Result("swapped", "")
+    result = deck_world.deck("update")
+    assert deck_world.restarts == [] and "The new version starts when the game is over" in " ".join(result.output.split())
+
+
+def test_deck_remove_also_takes_the_backup_and_the_update_notes(deck_world, lgb_home):
+    app = lgb_home / "LinuxGameBench.AppImage"
+    app.write_bytes(b"app")
+    backup = app.with_name(app.name + ".bak")
+    notes = [deck_config.data_dir() / name for name in ("update-pending", "update-tries", "update-rolled-back")]
+    for path in (backup, *notes):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+    assert deck_world.deck("remove").exit_code == 0
+    assert not backup.exists() and not any(path.exists() for path in notes) and app.exists()      # the program that ran it stays
+
+
+def test_deck_status_shows_the_switch_with_the_note_lgb_config_has(deck_world, monkeypatch):
+    shown = lambda: " ".join(deck_world.deck("status").output.split())
+    assert re.search(r"auto-?update: on", shown()) and "not on this stage" not in shown()
+    monkeypatch.setenv("LGB_STAGE", "dev")
+    assert re.search(r"auto-?update: on", shown()) and "not on this stage" in shown()        # the switch is on, this stage never updates
+    deck_world.au.set_enabled(False)
+    assert re.search(r"auto-?update: off", shown()) and "not on this stage" not in shown()
+
+
+@pytest.mark.parametrize("wanted, code", [(True, 75), (False, 0)], ids=["restart-wanted", "plain-stop"])
+def test_deck_run_ends_with_75_when_a_new_app_is_in_place(lgb_home, monkeypatch, wanted, code):
+    """systemd restarts on a failure exit only (Restart=on-failure): 75 is how the service asks for its new AppImage."""
+    service = importlib.import_module("linux_game_benchmark.deck.service")
+    monkeypatch.setattr(deck_cli, "detect_steam_deck", lambda: DeckInfo(is_deck=True, model="LCD", steamos_version="3.8", game_mode=False))
+    monkeypatch.setattr(deck_cli, "GamepadReader", lambda **kwargs: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(deck_cli, "user_manager_cgroup", lambda: None)
+    monkeypatch.setattr(deck_setup, "ensure_sounds", lambda: {})
+    monkeypatch.setattr(deck_cli.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(service, "run_forever", lambda service_, reader, stop: setattr(service_, "restart_wanted", wanted))
+    assert CliRunner().invoke(deck_cli.deck_app, ["run"]).exit_code == code
+
+
+# --- the service itself ---
+
+def test_after_the_swap_the_service_waits_for_the_game_to_end(rig):
+    rig.tick(0)
+    assert rig.tick(301) is False                                             # the swap happens here
+    rig.busy = True
+    assert not any(rig.tick(s) for s in (302, 303, 400))                      # a game started: the new file is in place, nothing restarts
+    rig.busy = False
+    assert rig.tick(401) is True
+
+
+@pytest.mark.parametrize("pending, busy, ends", [("0.1.99", False, True), ("0.1.99", True, False), (settings.CLIENT_VERSION, False, False)],
+                         ids=["older-than-pending-and-idle", "older-than-pending-but-busy", "running-the-pending-version"])
+def test_a_service_that_runs_an_older_version_than_the_pending_one_restarts_when_nothing_is_going_on(rig, pending, busy, ends):
+    """`deck update` swapped the file but a game was running: the service restarts later (clarification 4)."""
+    rig.newer, rig.busy = None, busy
+    (rig.data / "update-pending").write_text(pending + "\n")
+    assert any(rig.tick(s) for s in (0, 1, 2)) is ends
+
+
+@pytest.mark.parametrize("pending", [True, False], ids=["a-pending-update-ran-well", "no-update-pending"])
+def test_the_failures_are_forgotten_only_when_a_pending_update_has_run_well(rig, pending):
+    rig.newer = None
+    settings.ensure_config_dir()
+    (settings.CONFIG_DIR / "autoupdate.json").write_text(json.dumps({"version": TARGET, "failures": 1, "failed_at": time.time() - 7200}))
+    if pending:
+        (rig.data / "update-pending").write_text(settings.CLIENT_VERSION + "\n")
+    rig.tick(0)
+    rig.tick(121)
+    assert ("failures" not in rig.au.load_state()) is pending
+
+
+def test_a_download_a_game_interrupted_starts_over_in_half_an_hour_with_a_fresh_cancel(rig):
+    rig.status = "cancelled"
+    rig.tick(0)
+    rig.tick(301)
+    rig.tick(301 + 600)
+    assert len(rig.updates) == 1                                              # not yet
+    rig.tick(301 + 2400)
+    assert len(rig.updates) == 2 and rig.cancel_states == [False, False]      # the first one's cancel is spent, this one starts clean
+
+
+def test_a_download_is_not_started_when_the_machine_got_busy_during_the_question(rig, monkeypatch):
+    given = []
+
+    class Capture(Inline):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            given.append(kwargs["args"])
+    monkeypatch.setattr(threading, "Thread", Capture)
+    monkeypatch.setattr(BenchmarkAPIClient, "check_for_updates", lambda self: given[-1][0].set() or TARGET)    # the cancel is set meanwhile
+    assert not any(rig.tick(s) for s in (0, 301, 302)) and rig.updates == []
+
+
+def test_the_next_check_is_spread_around_six_hours(rig):
+    rig.newer = None
+    gaps = []
+    for _ in range(12):
+        up, found = rig.new(), []
+        for seconds in range(0, 7 * HOUR, 60):
+            before = len(rig.checks)
+            up.tick(rig.start + seconds)
+            found += [seconds] * (len(rig.checks) - before)
+        gaps.append(found[1] - found[0])
+    assert all(5.5 * HOUR - 60 <= gap <= 6.5 * HOUR + 60 for gap in gaps) and len(set(gaps)) > 1       # not every Deck in the same minute
+
+
+# --- the guard script, more ---
+
+def test_after_a_rollback_the_next_update_counts_from_one(guard):
+    (guard.data / "update-pending").write_text(TARGET + "\n")
+    for _ in range(4):
+        assert guard.start() == 0
+    assert guard.app.read_bytes() == guard.old and not (guard.data / "update-tries").exists()
+
+
+def test_without_a_backup_the_guard_goes_on_counting(guard):
+    (guard.data / "update-pending").write_text(TARGET + "\n")
+    guard.app.with_name(guard.app.name + ".bak").unlink()
+    assert [guard.start() for _ in range(6)] == [0] * 6
+    assert (guard.data / "update-tries").read_text().strip() == "6" and guard.app.read_bytes() == guard.new

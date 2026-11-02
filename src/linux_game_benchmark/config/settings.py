@@ -33,6 +33,18 @@ class Settings:
     # Client version
     CLIENT_VERSION = "0.1.50"
 
+    @staticmethod
+    def deck_data_dir() -> Path:
+        """~/.local/share/lgb/deck (LGB_DATA_DIR overrides, used by tests)."""
+        base = os.environ.get("LGB_DATA_DIR") or os.path.join(
+            os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "lgb")
+        return Path(base) / "deck"
+
+    @classmethod
+    def deck_guard_path(cls) -> Path:
+        """Written by `deck setup`: on this device the updates belong to the Deck service."""
+        return cls.deck_data_dir() / "update-guard.sh"
+
     def _load_config(self) -> dict:
         """Load config from file."""
         if self.CONFIG_FILE.exists():

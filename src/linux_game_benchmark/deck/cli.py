@@ -6,7 +6,6 @@ import json
 import os
 import signal
 import subprocess
-import threading
 import time
 import webbrowser
 from typing import Optional
@@ -257,7 +256,7 @@ def status() -> None:
                   f"{' (Game Mode)' if deck.game_mode else ''}")
     console.print(f"Service:     {deck_setup.service_state()}")
     last_check = autoupdate.load_state().get("last_check")
-    console.print(f"Version:     {settings.CLIENT_VERSION}   auto-update: {'on' if autoupdate.enabled() else 'off'}   "
+    console.print(f"Version:     {settings.CLIENT_VERSION}   auto-update: {autoupdate.switch_text()}   "
                   f"last check: {time.strftime('%Y-%m-%d %H:%M', time.localtime(last_check)) if last_check else 'never'}")
     console.print(f"Chord:       {chord_label(cfg.chord)}   recording: {cfg.record_seconds:.0f} s   "
                   f"auto-upload: {'on' if cfg.auto_upload else 'off'}")
@@ -314,11 +313,15 @@ def update() -> None:
         console.print(f"v{settings.CLIENT_VERSION} is up to date (or the server cannot be reached).", markup=False)
         return
     console.print(f"Updating to v{target} ...", markup=False)
-    result = autoupdate.update_appimage(target, threading.Event(), keep_backup=True, pending=updater.pending_path())
+    with autoupdate.cancel_when(_machine_busy) as cancel:
+        result = autoupdate.update_appimage(target, cancel, keep_backup=True, pending=updater.pending_path(), force=True)
     if result.status != "swapped":
         reason = {"busy": "another update is running", "waiting": "the last try failed, the next one has to wait"}
         console.print(result.text or reason.get(result.status, result.status), markup=False, soft_wrap=True)
         raise typer.Exit(1)
+    if _machine_busy():
+        console.print(f"[green]✓[/green] updated to v{target}. The new version starts when the game is over.")
+        return
     console.print(f"[green]✓[/green] updated to v{target}, restarting the service")
     try:
         deck_setup.restart_service()

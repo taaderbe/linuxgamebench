@@ -18,6 +18,7 @@ import wave
 from pathlib import Path
 from typing import Optional
 
+from linux_game_benchmark.config.settings import settings
 from linux_game_benchmark.deck import config as deck_config
 
 MARKER_START = "### LGB-MANAGED-START"
@@ -62,7 +63,8 @@ STEAM_DROPIN = "steam-launcher.service.d/linuxgamebench.conf"
 
 # The way back from an update that does not start, in plain sh: a new AppImage that cannot run Python cannot save itself. It runs
 # before every start of the service and must never keep the service from starting, so every way out is exit 0. The fourth start
-# of a pending update puts the old AppImage back; the service removes update-pending once it has run for two minutes.
+# of a pending update puts the old AppImage back; the service removes update-pending once it has run for two minutes. The dash
+# in the unit's line says the same to systemd: a guard script that is gone never keeps the service from starting.
 GUARD_SCRIPT = """\
 # Written by Linux Game Bench: brings the old AppImage back when an update does not start.
 app=$1
@@ -234,7 +236,7 @@ def write_link_launcher(command: Optional[str] = None) -> Path:
 
 
 def guard_path() -> Path:
-    return deck_config.data_dir() / "update-guard.sh"
+    return settings.deck_guard_path()
 
 
 def service_command() -> str:
@@ -250,7 +252,7 @@ def unit_text(command: Optional[str] = None) -> str:
     # The one-line installer sets this when FUSE is missing; systemd would not inherit it, so the unit carries it on
     extract = "Environment=APPIMAGE_EXTRACT_AND_RUN=1\n" if os.environ.get("APPIMAGE_EXTRACT_AND_RUN") == "1" else ""
     appimage = os.environ.get("APPIMAGE")
-    guard = f'ExecStartPre=/bin/sh "{guard_path()}" "{appimage}" "{deck_config.data_dir()}"\n' if appimage else ""
+    guard = f'ExecStartPre=-/bin/sh "{guard_path()}" "{appimage}" "{deck_config.data_dir()}"\n' if appimage else ""
     return (
         "[Unit]\n"
         "Description=Linux Game Bench - Steam Deck recorder\n"
@@ -319,7 +321,9 @@ def remove_all() -> list[str]:
         _systemctl("disable", "--now", UNIT_NAME)
     except (OSError, subprocess.SubprocessError):
         pass
-    for path in (unit_path(), env_file_path(), mangoapp_dropin_path(), steam_dropin_path(), link_launcher_path(), guard_path()):
+    appimage = os.environ.get("APPIMAGE")
+    for path in (unit_path(), env_file_path(), mangoapp_dropin_path(), steam_dropin_path(), link_launcher_path(),
+                 *deck_config.data_dir().glob("update-*"), *([Path(os.path.realpath(appimage) + ".bak")] if appimage else [])):
         if path.exists():
             path.unlink()
             done.append(str(path))

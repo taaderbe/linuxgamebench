@@ -15,6 +15,7 @@ from typing import Callable, Optional
 
 from linux_game_benchmark import autoupdate
 from linux_game_benchmark.api import client as api_client
+from linux_game_benchmark.config.settings import settings
 from linux_game_benchmark.deck import config as deck_config
 from linux_game_benchmark.deck import setup as deck_setup
 
@@ -49,7 +50,7 @@ class DeckUpdater:
             if self.busy():
                 self._cancel.set()
             return False
-        if self._swapped:
+        if self._swapped or self._behind_pending():
             return not self.busy()
         if not self._settled and now - self._started >= HEALTHY_AFTER:
             self._settled = True
@@ -66,6 +67,17 @@ class DeckUpdater:
             self._worker = threading.Thread(target=self._work, args=(self._cancel,), daemon=True, name="lgb-update")
             self._worker.start()
         return False
+
+    @staticmethod
+    def _behind_pending() -> bool:
+        """`deck update` swapped the file while a game ran, this process is still the old program. Only newer counts (a release
+        may report more than the server announced), and only before the first start of it: a restart that brought nothing
+        must not be repeated."""
+        try:
+            pending = pending_path().read_text().strip()
+        except OSError:
+            return False
+        return api_client._is_newer_version(pending, settings.CLIENT_VERSION) and not pending_path().with_name("update-tries").exists()
 
     @staticmethod
     def _allowed() -> bool:

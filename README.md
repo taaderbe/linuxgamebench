@@ -172,13 +172,21 @@ The GUI provides the same features as the CLI: scan games, configure settings, r
 
 ### Updates
 
-Updates come by themselves, and a benchmark never waits for one:
+Updates come by themselves, and a failed update never stops a benchmark:
 
 - **AppImage:** a new version downloads in the background, its signature is checked, and it is active on the next start. If the file cannot be replaced, the app shows the download link.
 - **pipx:** `lgb benchmark` and `lgb-gui` update when they start and go on in the new version.
-- **Steam Deck:** the service updates itself between games. `deck update` does it now.
+- **Steam Deck:** the service updates itself between games. To do it now: `~/Applications/LinuxGameBench.AppImage deck update`
 
-Turn it off with `lgb config autoupdate off` (on the Deck also `deck autoupdate off`) or set `LGB_NO_AUTOUPDATE=1`.
+Turn it off:
+
+```bash
+lgb config autoupdate off                                        # pipx
+./LinuxGameBench-x86_64.AppImage config autoupdate off           # AppImage
+~/Applications/LinuxGameBench.AppImage deck autoupdate off       # Steam Deck
+```
+
+`LGB_NO_AUTOUPDATE=1` in the environment turns it off for commands you start from that shell. The Deck service does not see it, so on the Deck use the command above.
 
 By hand, with pipx:
 

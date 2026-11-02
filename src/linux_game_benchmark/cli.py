@@ -214,13 +214,6 @@ def version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-def _update_way() -> str:
-    """How this installation updates by itself: "appimage", "pipx" or "none" (also when it is switched off)."""
-    from linux_game_benchmark import autoupdate
-
-    return autoupdate.install_kind() if autoupdate.enabled() else "none"
-
-
 def _announce_download(version: str) -> bool:
     """AppImage: say what happens; False when this file cannot be replaced and the person got the link instead."""
     from linux_game_benchmark import autoupdate
@@ -249,11 +242,13 @@ def require_latest_version(ctx: Optional[typer.Context] = None) -> None:
         restarted = os.environ.pop("LGB_UPDATED_TO", "")  # started again by the update: never a second try
         if restarted and restarted == settings.CLIENT_VERSION:
             console.print(f"[green]Updated to v{restarted}[/green]")
-        new_version = check_for_updates()
+        new_version = check_for_updates() if autoupdate.asks_for_version() else None
         if new_version:
             console.print(f"[yellow]Update available: v{new_version}[/yellow] [dim](current: v{__version__})[/dim]")
-            way = _update_way()
-            if way == "pipx" and not restarted:
+            way = autoupdate.update_way()
+            if way == "service":
+                console.print(autoupdate.SERVICE_UPDATES)
+            elif way == "pipx" and not restarted:
                 if autoupdate.update_pipx(new_version, console, settings.API_BASE_URL) == UPDATED:
                     autoupdate.restart_same_command(new_version)
             elif way == "appimage":
@@ -302,14 +297,16 @@ def main(
         from linux_game_benchmark.api.client import check_for_updates
         from linux_game_benchmark.config.settings import settings
 
-        new_version = check_for_updates()
+        new_version = check_for_updates() if autoupdate.asks_for_version() else None
         if new_version:
             console.print(
                 f"[yellow]Update available: v{new_version}[/yellow] "
                 f"[dim](current: v{__version__})[/dim]"
             )
-            way = _update_way()
-            if way == "appimage":
+            way = autoupdate.update_way()
+            if way == "service":
+                console.print(autoupdate.SERVICE_UPDATES)
+            elif way == "appimage":
                 if _announce_download(new_version):
                     autoupdate.spawn_background()
             elif way == "pipx":
@@ -444,15 +441,16 @@ def self_check() -> None:
 @app.command(name="autoupdate-run", hidden=True)
 def autoupdate_run() -> None:
     """The AppImage updating itself, started in the background."""
-    import threading
     from linux_game_benchmark import autoupdate
     from linux_game_benchmark.api.client import check_for_updates
 
-    if autoupdate.enabled():
-        autoupdate.note_check()
-        new_version = check_for_updates()
-        if new_version and autoupdate.install_kind() == "appimage":
-            autoupdate.update_appimage(new_version, threading.Event())
+    if not autoupdate.enabled() or autoupdate.service_updates() or autoupdate.benchmark_running():
+        return
+    autoupdate.note_check()
+    new_version = check_for_updates()
+    if new_version and autoupdate.install_kind() == "appimage":
+        with autoupdate.cancel_when(autoupdate.benchmark_running) as cancel:
+            autoupdate.update_appimage(new_version, cancel)
 
 
 @app.command()
@@ -500,8 +498,7 @@ def config(
         stage_color = {"dev": "yellow", "rc": "cyan", "preprod": "blue", "prod": "green"}.get(stage, "white")
         console.print(f"[bold]Stage:[/bold] [{stage_color}]{stage}[/{stage_color}]")
         console.print(f"[bold]Server:[/bold] {settings.API_BASE_URL}")
-        note = " [dim](not on this stage or with LGB_NO_AUTOUPDATE)[/dim]" if autoupdate.switch_on() and not autoupdate.enabled() else ""
-        console.print(f"[bold]Auto-update:[/bold] {'on' if autoupdate.switch_on() else 'off'}{note}")
+        console.print(f"[bold]Auto-update:[/bold] {autoupdate.switch_text()}")
         console.print(f"\n[dim]Change with: lgb config --stage dev, lgb config autoupdate off[/dim]")
 
 
@@ -1343,6 +1340,14 @@ def benchmark(
 
     # Bring the client up to date, the run goes on either way
     require_latest_version(ctx)
+
+    # An update of another process stands back while this runs. After the gate: the end of a command undoes the last thing first,
+    # so the lock is free before the update of this AppImage starts
+    from linux_game_benchmark import autoupdate
+
+    lock = autoupdate.hold_benchmark()
+    if lock is not None:
+        ctx.call_on_close(lock.close)
 
     show_hud = _overlay_visible(show_hud)
 

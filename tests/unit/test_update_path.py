@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -374,25 +375,105 @@ def test_update_info_imports_without_qt():
     assert (done.returncode, done.stdout.strip()) == (0, "False"), done.stderr
 
 
-def test_a_step_that_hangs_is_interrupted_with_its_children_and_the_update_does_not_block(monkeypatch, tmp_path, su):
+def write_step(tmp_path, body):
+    """A fake `pipx` on a PATH of its own: a shell script, the leader of its step's process group, which writes its pid to
+    leader.pid. In `body`: {py} is a Python, {child} and {mark} are files a child writes its pid and notes to."""
+    script = tmp_path / "bin" / "pipx"
+    script.parent.mkdir(exist_ok=True)
+    text = f'#!/bin/sh\necho $$ > "{tmp_path / "leader.pid"}"\n' + body
+    script.write_text(text.replace("{py}", sys.executable).replace("{child}", str(tmp_path / "child.pid")).replace("{mark}", str(tmp_path / "mark")))
+    script.chmod(0o755)
+    return script
+
+
+def pids(tmp_path):
+    return [int((tmp_path / name).read_text()) for name in ("leader.pid", "child.pid")]
+
+
+SLEEPER = """'import os,sys,time; open(sys.argv[1], "w").write(str(os.getpid())); time.sleep(3141)' "{child}"\n"""
+
+
+def test_a_step_that_hangs_is_interrupted_with_its_children_and_the_update_does_not_block(monkeypatch, tmp_path, su, gone):
     """UPDATE_TIMEOUT over: SIGINT to the whole group first (pip rolls back on it), the person gets the hand command."""
     for module in (su, importlib.import_module("linux_game_benchmark.autoupdate")):
         monkeypatch.setattr(module, "UPDATE_TIMEOUT", 0.5, raising=False)
-    fake_bin, marker = tmp_path / "bin", tmp_path / "interrupted"
-    fake_bin.mkdir()
-    (fake_bin / "pipx").write_text(f'#!/bin/sh\ntrap \'echo int >> "{marker}"; exit 130\' INT\nsleep 3141.59\n')  # sleep: a child of the step
-    (fake_bin / "pipx").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    script = write_step(tmp_path, 'trap \'echo int >> "{mark}"; exit 130\' INT\n"{py}" -c ' + SLEEPER)     # the Python: a child of the step
+    monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
     previous = signal.signal(signal.SIGALRM, lambda *args: (_ for _ in ()).throw(TimeoutError("the update did not come back")))
     signal.alarm(20)  # a step nobody ends would hold the test for ever
     try:
         result, calls, kwargs, out, left, reads = run_update(monkeypatch, tmp_path, su, "pipx", [], real_steps=True)
-        assert result == su.NOT_UPDATED and "Update with this command" in out and "int" in marker.read_text()
-        assert not subprocess.run(["pgrep", "-f", "[s]leep 3141.59"], capture_output=True).stdout  # no child left behind
+        assert result == su.NOT_UPDATED and "Update with this command" in out and "int" in (tmp_path / "mark").read_text()
+        assert all(gone(pid) for pid in pids(tmp_path))                           # the group of this step: no search over the machine
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
-        subprocess.run(["pkill", "-f", "[s]leep 3141.59"])
+
+
+def test_sigint_reaches_the_whole_group_so_pip_can_roll_back(monkeypatch, tmp_path, su, gone):
+    monkeypatch.setattr(su, "GRACE_SECONDS", 3.0)
+    handler = ("'import os,signal,sys,time\ndef stop(*a):\n    open(sys.argv[2], \"a\").write(\"child\\n\")\n    sys.exit(0)\n"
+               "signal.signal(signal.SIGINT, stop)\nopen(sys.argv[1], \"w\").write(str(os.getpid()))\ntime.sleep(3141)' \"{child}\" \"{mark}\"\n")
+    script = write_step(tmp_path, 'trap \'echo leader >> "{mark}"; exit 130\' INT\n"{py}" -c ' + handler)
+    assert su._run_step([str(script)], time.monotonic() + 1.0) is False
+    assert sorted((tmp_path / "mark").read_text().split()) == ["child", "leader"]     # the child itself got the signal, not only the shell
+    assert all(gone(pid) for pid in pids(tmp_path))
+
+
+@pytest.mark.parametrize("leader", ["ends", "ignores"], ids=["leader-ends-on-sigint", "leader-ignores-sigint"])
+def test_a_step_is_ended_with_everything_it_started_after_the_grace_time(monkeypatch, tmp_path, su, gone, leader):
+    """A child that ignores SIGINT must not outlive the update, whether or not the group leader is still there (clarification 8)."""
+    monkeypatch.setattr(su, "GRACE_SECONDS", 1.0)
+    ignoring = ("'import os,signal,sys,time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nopen(sys.argv[1], \"w\").write(str(os.getpid()))\n"
+                "time.sleep(3141)' \"{child}\" &\nwait\n")
+    script = write_step(tmp_path, ("trap 'exit 130' INT" if leader == "ends" else "trap '' INT") + '\n"{py}" -c ' + ignoring)
+    assert su._run_step([str(script)], time.monotonic() + 1.0) is False
+    assert all(gone(pid, 6) for pid in pids(tmp_path))
+
+
+def test_the_cancel_button_ends_a_running_step_like_the_time_limit(monkeypatch, tmp_path, su, gone):
+    monkeypatch.setattr(su, "GRACE_SECONDS", 2.0)
+    script = write_step(tmp_path, '"{py}" -c ' + SLEEPER)
+    timer = threading.Timer(0.8, su.STOP.set)
+    timer.start()
+    began = time.monotonic()
+    try:
+        assert su._run_step([str(script)], time.monotonic() + 20) is False
+        assert time.monotonic() - began < 10                                      # long before the 20 s of the time limit
+    finally:
+        timer.cancel()
+        su.STOP.clear()
+    assert all(gone(pid) for pid in pids(tmp_path))
+
+
+def test_after_a_step_that_had_to_be_ended_no_further_step_starts(monkeypatch, tmp_path, su):
+    ran = []
+    monkeypatch.setattr(su, "_run_step", lambda step, deadline: ran.append(step) or False)
+    result = run_update(monkeypatch, tmp_path, su, "pipx", [(0, SAME), (0, SAME)])[0]
+    assert result == su.NOT_UPDATED and ran == [UP]                               # `pipx upgrade` timed out: no `pipx install --force` on top
+
+
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def test_rollback_installs_the_commit_from_before_the_update_in_a_group_of_its_own(monkeypatch, tmp_path, su):
+    set_world(monkeypatch, tmp_path, "pipx", gui=True)
+    calls = []
+    patch_steps(monkeypatch, runner := fake_run([(0, "", SAME), (1, "", SAME)], calls))
+    assert bool(su.rollback(COMMIT, True)) is True and bool(su.rollback(COMMIT, False)) is False
+    assert calls == [["pipx", "install", "--force", f"{GUI_SPEC}@{COMMIT}"],
+                     ["pipx", "install", "--force", f"{update_info.install_spec(False)}@{COMMIT}"]]
+    assert all(kwargs.get("start_new_session") for kwargs in runner.kwargs)
+
+
+def test_a_rollback_that_hangs_is_ended_after_the_time_limit(monkeypatch, tmp_path, su, gone):
+    monkeypatch.setattr(su, "UPDATE_TIMEOUT", 0.5)
+    monkeypatch.setattr(su, "GRACE_SECONDS", 1.0)
+    script = write_step(tmp_path, 'sleep 3141\n')
+    monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
+    began = time.monotonic()
+    assert not su.rollback(COMMIT, False) and time.monotonic() - began < 15
+    assert gone(int((tmp_path / "leader.pid").read_text()))
 
 
 @pytest.fixture
@@ -448,8 +529,8 @@ def args_of(call):
 
 @pytest.mark.parametrize("kind, off, outcome, updated_to, pipx, restart, manual", [
     ("pipx", None, "UPDATED", None, 1, 1, 0), ("pipx", None, "NOT_UPDATED", None, 1, 0, 0), ("pipx", None, "UPDATED", TARGET, 0, 0, None),
-    ("pipx", "switch", "UPDATED", None, 0, 0, 1), ("pipx", "variable", "UPDATED", None, 0, 0, 1), ("pipx", "stage", "UPDATED", None, 0, 0, 1),
-    ("pipx", "api-url", "UPDATED", None, 0, 0, 1), ("none", None, "UPDATED", None, 0, 0, 1), ("appimage", "switch", "UPDATED", None, 0, 0, 1),
+    ("pipx", "switch", "UPDATED", None, 0, 0, 0), ("pipx", "variable", "UPDATED", None, 0, 0, 0), ("pipx", "stage", "UPDATED", None, 0, 0, 1),
+    ("pipx", "api-url", "UPDATED", None, 0, 0, 1), ("none", None, "UPDATED", None, 0, 0, 1), ("appimage", "switch", "UPDATED", None, 0, 0, 0),
 ], ids=["pipx-updated-restarts", "pipx-not-updated-goes-on", "pipx-already-restarted-once", "pipx-switch-off", "pipx-variable", "pipx-stage",
         "pipx-api-url", "no-way-to-update", "appimage-switch-off"])
 def test_upload_gate_asks_nothing_and_never_ends_the_command(monkeypatch, cli_world, kind, off, outcome, updated_to, pipx, restart, manual):
@@ -461,6 +542,7 @@ def test_upload_gate_asks_nothing_and_never_ends_the_command(monkeypatch, cli_wo
         monkeypatch.setenv("LGB_UPDATED_TO", updated_to)  # the command was started again by the update: no second try
     cli.require_latest_version()  # returns: no question, no Exit(1), the upload goes on
     assert seen.asked == [] and seen.image == [] and seen.spawn == []
+    assert (seen.checks == []) is (off in ("switch", "variable"))  # off: not even the question to the server (clarification 3)
     assert [args_of(call) for call in seen.pipx] == [TARGET] * pipx and [args_of(call) for call in seen.restart] == [TARGET] * restart
     assert manual is None or len(seen.manual) == manual  # the way to do it by hand is shown when nothing is done
 
@@ -475,7 +557,7 @@ def test_upload_gate_with_nothing_to_do_changes_nothing(cli_world, newer):
 
 @pytest.mark.parametrize("returns, env, appimage, gui", [
     ([1, 2], "pipx", None, True), ([], "system", None, False), ([], "pipx", APP, False), ([1], "pipx-without-pipx", None, False),
-], ids=["pipx-failed-gui", "nothing-to-run", "appimage-switch-off", "pip-failed"])
+], ids=["pipx-failed-gui", "nothing-to-run", "appimage-other-stage", "pip-failed"])
 def test_upload_gate_goes_on_with_the_hand_command(monkeypatch, tmp_path, su, cli_world, capsys, returns, env, appimage, gui):
     """The real way behind the gate: what it could not do, the person is shown (AppImage: where to download) and the command
     goes on - nothing ends with exit 0 before the run."""
@@ -483,7 +565,7 @@ def test_upload_gate_goes_on_with_the_hand_command(monkeypatch, tmp_path, su, cl
     setup(TARGET)
     set_world(monkeypatch, tmp_path, env, gui, appimage)
     if appimage:
-        OFF["switch"](monkeypatch)
+        OFF["stage"](monkeypatch)  # an AppImage without the APPDIR of ours is none of ours: the download instructions are all there is
     patch_steps(monkeypatch, fake_run([(rc, "", SAME) for rc in returns], []))
     monkeypatch.setattr(su, "installed_version", lambda: OLD)  # nothing changed on disk
     cli.require_latest_version()  # returns: an Exit would fail the test
@@ -502,9 +584,10 @@ def logout_world(monkeypatch, cli_world):
 
 
 @pytest.mark.parametrize("kind, off, spawn, manual, hint", [
-    ("appimage", None, 1, 0, False), ("pipx", None, 0, 0, True), ("pipx", "switch", 0, 1, False), ("pipx", "stage", 0, 1, False),
-    ("none", None, 0, 1, False),
-], ids=["appimage-updates-in-the-background", "pipx-waits-for-the-next-benchmark", "pipx-switch-off", "pipx-stage", "no-way-to-update"])
+    ("appimage", None, 1, 0, False), ("pipx", None, 0, 0, True), ("pipx", "switch", 0, 0, False), ("appimage", "variable", 0, 0, False),
+    ("pipx", "stage", 0, 1, False), ("none", None, 0, 1, False),
+], ids=["appimage-updates-in-the-background", "pipx-waits-for-the-next-benchmark", "pipx-switch-off", "appimage-variable", "pipx-stage",
+        "no-way-to-update"])
 def test_start_check_tells_but_never_asks_and_the_command_runs(monkeypatch, logout_world, kind, off, spawn, manual, hint):
     run, setup = logout_world
     seen = setup(TARGET, kind)
@@ -515,6 +598,7 @@ def test_start_check_tells_but_never_asks_and_the_command_runs(monkeypatch, logo
     assert seen.asked == [] and seen.pipx == [] and seen.restart == [] and seen.image == []  # nothing downloaded in this run
     assert (len(seen.spawn), len(seen.manual)) == (spawn, manual)
     assert ("next lgb benchmark" in result.output) is hint
+    assert (seen.checks == []) is (off in ("switch", "variable"))  # off: the server is not even asked (clarification 3)
 
 
 @pytest.mark.parametrize("argv, checks", [(["deck", "--help"], 0), (["self-check"], 0), (["autoupdate-run"], 1), (["benchmark", "1"], 1)])
@@ -532,6 +616,127 @@ def test_autoupdate_run_updates_to_what_the_server_announces(logout_world):
     assert run("autoupdate-run").exit_code == 0 and [args_of(call) for call in seen.image] == [TARGET]
     seen = setup(None, "appimage")
     assert run("autoupdate-run").exit_code == 0 and seen.image == []
+
+
+@pytest.mark.parametrize("off", OFF)
+def test_autoupdate_run_asks_nothing_when_the_update_is_off(monkeypatch, logout_world, off):
+    run, setup = logout_world
+    seen = setup(TARGET, "appimage")
+    OFF[off](monkeypatch)
+    assert run("autoupdate-run").exit_code == 0 and seen.checks == [] and seen.image == []
+
+
+# --- the Deck service owns the update of its device (clarification 2) ---
+
+SERVICE = "The background service updates this device."
+
+
+def test_with_the_service_the_start_check_loads_and_swaps_nothing_and_says_who_does(logout_world, service_guard):
+    run, setup = logout_world
+    seen = setup(TARGET, "appimage")
+    service_guard()
+    result = run("logout")
+    assert result.exit_code == 0 and "LOGGED-OUT" in result.output and SERVICE in result.output
+    assert [seen.spawn, seen.image, seen.pipx, seen.restart, seen.manual, seen.asked] == [[]] * 6
+
+
+@pytest.mark.parametrize("with_ctx", [True, False])
+def test_with_the_service_the_gate_loads_and_swaps_nothing_and_the_run_goes_on(cli_world, service_guard, capsys, with_ctx):
+    cli, setup = cli_world
+    seen = setup(TARGET, "appimage")
+    closing = []
+    service_guard()
+    cli.require_latest_version(types.SimpleNamespace(call_on_close=closing.append) if with_ctx else None)
+    assert SERVICE in capsys.readouterr().out and closing == []
+    assert [seen.spawn, seen.image, seen.pipx, seen.restart, seen.manual, seen.asked] == [[]] * 6
+
+
+def test_with_the_service_benchmark_runs_without_an_update_after_it(monkeypatch, logout_world, service_guard):
+    run, setup = logout_world
+    seen = setup(TARGET, "appimage")
+    service_guard()
+
+    def run_goes_on():
+        seen.order.append("run")
+        raise typer.Exit(5)
+    monkeypatch.setattr("linux_game_benchmark.mangohud.manager.check_mangohud_installation", run_goes_on)
+    result = run("benchmark", "1")
+    assert result.exit_code == 5 and SERVICE in result.output and seen.order == ["run"] and seen.spawn == [] and seen.image == []
+
+
+def test_with_the_service_autoupdate_run_loads_and_swaps_nothing(logout_world, service_guard):
+    run, setup = logout_world
+    seen = setup(TARGET, "appimage")
+    service_guard()
+    assert run("autoupdate-run").exit_code == 0 and seen.image == [] and seen.spawn == []
+
+
+def test_without_the_guard_file_the_commands_update_as_before(logout_world):
+    run, setup = logout_world
+    seen = setup(TARGET, "appimage")
+    result = run("logout")
+    assert SERVICE not in result.output and len(seen.spawn) == 1
+    assert run("autoupdate-run").exit_code == 0 and len(seen.image) == 1
+
+
+# --- the update through the person's own start (idea 021, round 3 edges) ---
+
+@pytest.mark.parametrize("told, shown", [("current", True), ("9.9.9", False)], ids=["the-version-we-are", "another-version"])
+def test_the_gate_tells_once_that_it_was_started_again_by_the_update_and_never_tries_twice(monkeypatch, cli_world, capsys, told, shown):
+    cli, setup = cli_world
+    seen = setup(TARGET, "pipx")
+    version = settings.CLIENT_VERSION if told == "current" else told
+    monkeypatch.setenv("LGB_UPDATED_TO", version)
+    cli.require_latest_version()
+    assert ("LGB_UPDATED_TO" not in os.environ) and (f"Updated to v{version}" in capsys.readouterr().out) is shown
+    assert seen.pipx == [] and seen.restart == [] and len(seen.manual) == 1        # the hand command, no second try
+
+
+@pytest.mark.parametrize("kind", ["pipx", "none"])
+def test_autoupdate_run_updates_only_an_appimage(logout_world, kind):
+    run, setup = logout_world
+    seen = setup(TARGET, kind)
+    assert run("autoupdate-run").exit_code == 0 and seen.image == [] and seen.pipx == [] and seen.spawn == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+@pytest.mark.parametrize("where", ["start-check", "gate"])
+def test_an_appimage_that_cannot_be_replaced_gets_the_link_and_no_download(monkeypatch, tmp_path, logout_world, appimage_env, capsys, where):
+    run, setup = logout_world
+    seen = setup(TARGET, "appimage")
+    folder = tmp_path / "Locked"
+    folder.mkdir()
+    (folder / "App.AppImage").write_bytes(b"x")
+    appimage_env(folder / "App.AppImage")
+    closing = []
+    folder.chmod(0o555)
+    try:
+        if where == "start-check":
+            out = run("logout").output
+        else:
+            importlib.import_module("linux_game_benchmark.cli").require_latest_version(types.SimpleNamespace(call_on_close=closing.append))
+            out = capsys.readouterr().out
+    finally:
+        folder.chmod(0o755)
+    assert f"{site_url(settings.API_BASE_URL)}/faq.html#install-gui" in out.replace("\n", "") and "Downloading" not in out
+    assert seen.spawn == [] and closing == []
+
+
+@pytest.mark.parametrize("where", ["start-check", "gate"])
+def test_an_appimage_that_can_be_replaced_says_what_happens(tmp_path, logout_world, appimage_env, capsys, where):
+    run, setup = logout_world
+    seen = setup(TARGET, "appimage")
+    (tmp_path / "App.AppImage").write_bytes(b"x")
+    appimage_env(tmp_path / "App.AppImage")
+    closing = []
+    if where == "start-check":
+        out = run("logout").output
+        assert len(seen.spawn) == 1
+    else:
+        importlib.import_module("linux_game_benchmark.cli").require_latest_version(types.SimpleNamespace(call_on_close=closing.append))
+        out = capsys.readouterr().out
+        assert len(closing) == 1 and seen.spawn == []                              # started when the command is over, not before
+    assert f"Downloading v{TARGET} in the background, active on the next start" in out
 
 
 def test_self_check_prints_its_version(logout_world):
@@ -558,6 +763,30 @@ def test_benchmark_asks_the_gate_before_anything_else(monkeypatch, logout_world,
     monkeypatch.setattr("linux_game_benchmark.mangohud.manager.check_mangohud_installation", run_goes_on)
     assert run("benchmark", "1").exit_code == 5
     assert seen.order == order and len(seen.checks) == 1 and seen.asked == [] and seen.image == []
+
+
+def test_benchmark_holds_the_benchmark_lock_while_it_runs(monkeypatch, logout_world, lock_state):
+    """The command stops at "Game not found", right after the library scan: the lock is held there and let go at the end."""
+    run, setup = logout_world
+    setup(None)
+    seen = []
+
+    class Scanner:
+        def scan(self):
+            seen.append(lock_state())
+            return []
+
+        def get_game_by_id(self, app_id):
+            return None
+    monkeypatch.setattr("linux_game_benchmark.steam.library_scanner.SteamLibraryScanner", Scanner)
+    monkeypatch.setattr("linux_game_benchmark.mangohud.manager.check_mangohud_installation", lambda: {"installed": True})
+    assert run("benchmark", "1").exit_code == 1
+    assert seen == ["held free"] and lock_state() == "free free"
+
+
+def test_readme_tells_how_to_turn_the_update_off_and_is_no_longer_experimental():
+    readme = (Path(__file__).parents[2] / "README.md").read_text()
+    assert "lgb config autoupdate off" in readme and "LGB_NO_AUTOUPDATE=1" in readme and "(experimental)" not in readme.lower()
 
 
 def test_config_switches_autoupdate_and_keeps_the_stage_option(logout_world):
