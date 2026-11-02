@@ -30,6 +30,7 @@ from linux_game_benchmark import self_update
 from linux_game_benchmark.signature import verify_file
 from linux_game_benchmark.api.client import _is_newer_version
 from linux_game_benchmark.config.settings import settings
+from linux_game_benchmark.gui import update_info
 from linux_game_benchmark.gui.update_info import has_gui, pipx_from_github, site_url
 
 IMAGE_NAME = "LinuxGameBench-x86_64.AppImage"
@@ -96,11 +97,8 @@ def switch_text() -> str:
 
 
 def own_appimage() -> Optional[Path]:
-    """The AppImage this code runs from. A child of another AppImage inherits its $APPIMAGE; that file is not ours to replace."""
-    app, appdir = os.environ.get("APPIMAGE"), os.environ.get("APPDIR")
-    if not app or not appdir or not Path(__file__).resolve().is_relative_to(os.path.realpath(appdir)):
-        return None
-    return Path(os.path.realpath(app))
+    app = update_info.own_appimage()
+    return Path(app) if app else None
 
 
 def install_kind() -> str:

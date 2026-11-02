@@ -107,6 +107,8 @@ def test_versions_in_sync():
 
 # --- instructions: pipx vs AppImage ---
 
+OURS = str(Path(update_info.__file__).resolve().parents[2])  # $APPDIR of an AppImage this code runs from
+
 def test_pipx_install_gets_copy_command(monkeypatch, tmp_path):
     set_world(monkeypatch, tmp_path, "pipx")  # the pipx environment is no longer assumed, it is recognised
     how = update_instructions("https://linuxgamebench.com/api/v1", env={})
@@ -115,9 +117,18 @@ def test_pipx_install_gets_copy_command(monkeypatch, tmp_path):
     assert how.open_url is None
 
 
+@pytest.mark.parametrize("appdir", [{}, {"APPDIR": ""}, {"APPDIR": "/tmp/.mount_OtherApp"}], ids=["no-appdir", "empty-appdir", "foreign-appdir"])
+def test_a_foreign_appimage_is_not_named_and_pipx_stays_the_way(monkeypatch, tmp_path, appdir):
+    """A terminal inside another AppImage hands its $APPIMAGE to our pipx `lgb`: that file is not ours to tell anybody to replace."""
+    set_world(monkeypatch, tmp_path, "pipx")
+    how = update_instructions(API, env={"APPIMAGE": "/opt/Other/Other.AppImage", **appdir})
+    assert how.kind == "pipx" and how.copy_text == PIPX_COMMAND and how.open_url is None
+    assert "Other" not in how.text
+
+
 def test_appimage_gets_download_page():
     how = update_instructions("https://linuxgamebench.com/api/v1",
-                              env={"APPIMAGE": "/home/user/Apps/LinuxGameBench-x86_64.AppImage"})
+                              env={"APPIMAGE": "/home/user/Apps/LinuxGameBench-x86_64.AppImage", "APPDIR": OURS})
     assert how.kind == "appimage"
     assert how.open_url == "https://linuxgamebench.com/faq.html#install-gui"
     assert "/home/user/Apps/LinuxGameBench-x86_64.AppImage" in how.text
@@ -169,8 +180,10 @@ def set_world(monkeypatch, tmp_path, env, gui=False, appimage=None):
         module.__spec__ = importlib.machinery.ModuleSpec(name, None)
         monkeypatch.setitem(sys.modules, name, module if there else None)
     monkeypatch.delenv("APPIMAGE", raising=False)
+    monkeypatch.delenv("APPDIR", raising=False)
     if appimage:
         monkeypatch.setenv("APPIMAGE", appimage)
+        monkeypatch.setenv("APPDIR", OURS)
 
 
 class Done:
@@ -586,7 +599,7 @@ def test_upload_gate_goes_on_with_the_hand_command(monkeypatch, tmp_path, su, cl
     setup(TARGET)
     set_world(monkeypatch, tmp_path, env, gui, appimage)
     if appimage:
-        OFF["stage"](monkeypatch)  # an AppImage without the APPDIR of ours is none of ours: the download instructions are all there is
+        OFF["stage"](monkeypatch)  # on another stage it never updates itself: the download instructions are all there is
     patch_steps(monkeypatch, fake_run([(rc, "", SAME) for rc in returns], []))
     monkeypatch.setattr(su, "installed_version", lambda: OLD)  # nothing changed on disk
     cli.require_latest_version()  # returns: an Exit would fail the test

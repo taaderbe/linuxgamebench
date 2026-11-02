@@ -2,7 +2,8 @@
 
 AppImage users can't run `pipx upgrade`: they have to download the new
 AppImage and replace their file. The AppImage runtime sets $APPIMAGE to the
-path of the running file, which is how we tell the two apart.
+path of the running file and $APPDIR to where it is mounted, which is how we
+tell the two apart.
 
 Everything else depends on where the program runs: pipx marks its environments
 with pipx_metadata.json, any other venv updates through its own pip if it has
@@ -90,9 +91,17 @@ def pipx_help(api_base_url: str) -> str:
     return f"pipx is missing. How to install it: {site_url(api_base_url)}/faq.html#install"
 
 
-def update_instructions(api_base_url: str, env: Optional[Mapping[str, str]] = None) -> UpdateInstructions:
+def own_appimage(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """The AppImage this code runs from. A child of another AppImage inherits its $APPIMAGE; that file is not ours to replace."""
     env = os.environ if env is None else env
-    appimage = env.get("APPIMAGE")
+    app, appdir = env.get("APPIMAGE"), env.get("APPDIR")
+    if not app or not appdir or not Path(__file__).resolve().is_relative_to(os.path.realpath(appdir)):
+        return None
+    return os.path.realpath(app)
+
+
+def update_instructions(api_base_url: str, env: Optional[Mapping[str, str]] = None) -> UpdateInstructions:
+    appimage = own_appimage(env)
     if appimage:
         return UpdateInstructions(
             kind="appimage",

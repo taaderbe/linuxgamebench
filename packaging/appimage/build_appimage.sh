@@ -92,7 +92,7 @@ import linux_game_benchmark.gui  # noqa: F401  (GUI package + PySide6 import)
 from linux_game_benchmark.config.settings import settings
 from linux_game_benchmark.gui.update_info import update_instructions
 assert settings.CLIENT_VERSION == sys.argv[1], (settings.CLIENT_VERSION, sys.argv[1])
-assert update_instructions("https://linuxgamebench.com/api/v1", {"APPIMAGE": "/x.AppImage"}).kind == "appimage"
+assert update_instructions("https://linuxgamebench.com/api/v1", {"APPIMAGE": "/x.AppImage", "APPDIR": sys.prefix}).kind == "appimage"
 print("bundle ok:", settings.CLIENT_VERSION)
 EOF
 
