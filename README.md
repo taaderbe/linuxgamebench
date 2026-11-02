@@ -47,7 +47,7 @@ See the [changelog](CHANGELOG.md) for what changed and when.
 
 ## Installation
 
-### No terminal needed: AppImage (experimental)
+### No terminal needed: AppImage
 
 The GUI as a portable AppImage (~130 MB, x86_64) - no pipx or Python setup:
 
@@ -58,7 +58,29 @@ chmod +x LinuxGameBench-x86_64.AppImage
 ./LinuxGameBench-x86_64.AppImage
 ```
 
-Requirements: glibc >= 2.28 (Ubuntu 20.04+, Debian 11+, Fedora 36+) and FUSE. MangoHud and the Vulkan tools still have to be installed on your system - the AppImage only bundles the app. To update, download the new AppImage and replace the file (the app tells you when a new version is out).
+Before the first start, install these once. MangoHud and the Vulkan tools do the measuring, FUSE starts the AppImage, and the xcb libraries draw the window:
+
+```bash
+# Arch Linux / Manjaro / CachyOS
+sudo pacman -S mangohud lib32-mangohud vulkan-tools fuse3 xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil libxkbcommon-x11
+```
+
+```bash
+# Ubuntu / Debian / Pop!_OS
+sudo apt install mangohud vulkan-tools fuse3 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xkb1 libxkbcommon-x11-0
+```
+
+```bash
+# Fedora
+sudo dnf install mangohud vulkan-tools fuse3 xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil libxkbcommon-x11
+```
+
+```bash
+# openSUSE
+sudo zypper install mangohud vulkan-tools fuse3 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xkb1 libxkbcommon-x11-0
+```
+
+Requirements: glibc >= 2.28 (Ubuntu 20.04+, Debian 11+, Fedora 36+). To update, download the new AppImage and replace the file (the app tells you when a new version is out).
 
 ### Arch Linux / CachyOS (Recommended)
 
