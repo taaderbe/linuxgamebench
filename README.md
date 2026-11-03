@@ -47,7 +47,7 @@ See the [changelog](CHANGELOG.md) for what changed and when.
 
 ## Installation
 
-### No terminal needed: AppImage
+### Without pipx: AppImage
 
 The GUI as a portable AppImage (~130 MB, x86_64) - no pipx or Python setup:
 
