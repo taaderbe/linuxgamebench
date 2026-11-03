@@ -2,6 +2,15 @@
 
 All notable changes to Linux Game Bench will be documented here.
 
+## 2026-11-03
+
+### Added
+- Automatic updates for pipx, AppImage and Steam Deck (signature-checked, never during a game)
+- FAQ: AppImage prerequisites per distribution and Steam Deck install buttons
+
+### Fixed
+- Updating no longer removes the GUI
+
 ## 2026-10-27
 
 ### Fixed
